@@ -22,26 +22,68 @@ ROSのPublisherがBest Effortでも、MPTCPは信頼性のあるバイトスト�
 
 ## アーキテクチャ
 
+図は2枚に分けています。1枚目はROSのデータが通る経路、2枚目はその経路を設定・維持する仕組みです。
+
+### データの経路
+
 ```mermaid
 flowchart LR
-  APP1[ROS 2アプリ] --> RMW1[rmw_multipath_cpp]
-  RMW1 --> Z1[このPCのZenoh Router]
-  Z1 --> P1[WANポリシーとクラス別フロー]
-  P1 --> B{ネットワークバックエンド}
-  B --> MPTCP[OpenMPTCProuter / MPTCP]
-  B --> MPQUIC[MQVPN / MPQUIC]
-  MPTCP --> PATHS[登録済みのIP経路]
-  MPQUIC --> PATHS
-  PATHS --> B2[相手PCのバックエンド]
-  B2 --> Z2[相手PCのZenoh Router]
-  Z2 --> RMW2[rmw_multipath_cpp]
-  RMW2 --> APP2[ROS 2アプリ]
-  CFG[PCごとに1つのJSON5] --> RMW1
-  CFG --> P1
-  CFG --> B
-  NM[権限を持つネットワーク管理] --> B
-  NM --> PATHS
+  subgraph ROBOT["ロボットPC（OMR Router側）"]
+    RA["ROS 2ノード<br/>rmw_multipath_cpp"]
+    RZ["Zenoh Router<br/>許可・遮断／優先度／クラス分け"]
+    subgraph RVM["OMR Router（QEMU VM）"]
+      RSS["Shadowsocks（sslocal）<br/>MPTCP"]
+      RMQ["MQVPNクライアント<br/>MPQUIC"]
+    end
+    RA <-->|"Unixソケット"| RZ
+    RZ <-->|"history :28001"| RSS
+    RZ <-->|"command :28000<br/>state :28002"| RMQ
+  end
+  subgraph LINKS["物理回線（現在 Wi-Fi×2、予定 有線×2＋Rajant）"]
+    L1["回線1"]
+    L2["回線2"]
+  end
+  subgraph CONTROL["管制PC（OMR Server側）"]
+    subgraph CNS["OMR Server（nspawnコンテナ）"]
+      CSS["Shadowsocks（ssserver）<br/>MPTCP"]
+      CMQ["MQVPNサーバ<br/>MPQUIC"]
+    end
+    CZ["Zenoh Router<br/>許可・遮断／配送"]
+    CA["ROS 2ノード<br/>rmw_multipath_cpp"]
+    CSS <--> CZ
+    CMQ <--> CZ
+    CZ <-->|"Unixソケット"| CA
+  end
+  RSS & RMQ <--> LINKS
+  LINKS <--> CSS & CMQ
 ```
+
+役割は2段に分かれています。
+
+- **Zenoh Router が「何を・どの方式で」送るかを決めます。** ROSの通信をクラスに分け、クラスごとにポート・優先度・DSCP・MPTCP/MPQUICを割り当てます。許可されていない通信はここで止まり、PCの外に出ません。
+- **OMR が「どの物理回線で」送るかを決めます。** MPTCPはカーネルのスケジューラ（default）、MPQUICはMQVPNのスケジューラ（wlb）が、パケットを各回線に振り分けます。
+
+| クラス | 中身 | ポート | 方式 | 優先度 / DSCP |
+|---|---|---|---|---|
+| command | Service・Action | 28000 | MPQUIC | 1 / 46 (EF) |
+| history | 履歴Topic（reliable） | 28001 | MPTCP | 1 / 46 (EF) |
+| state | 状態Topic（best effort） | 28002 | MPQUIC | 3 / 26 (AF31) |
+
+### 設定と管理の経路
+
+```mermaid
+flowchart TB
+  CFG["config/node.json5<br/>利用者が書く唯一の設定"]
+  CFG -->|"Router起動時に生成"| ZR["Zenoh Router の設定<br/>許可ルール・優先度・クラスのポート"]
+  CFG -->|"Router起動時に生成"| RS["RMW の設定<br/>ドメイン対応・Routerへの接続"]
+  CFG -->|"sudo ./multipath enroll"| ROOT["root の設定<br/>/etc/rmw-multipath"]
+  ZR -->|"クラス・ポート・DSCP・方式"| AG["OMRエージェント（root）"]
+  ROOT --> NM["ネットワーク管理サービス（root）<br/>NIC検出 → アドレス付与 → ピア認証 → 経路登録"]
+  AG --> OMR["OMR / MQVPN / Shadowsocks"]
+  NM --> OMR
+```
+
+この経路はROSのメッセージを運びません。回線とトンネルを用意し、切れたら張り直す役割です。ROSのプロセスはroot権限を持たず、OMRエージェントには決まった形式の要求（クラス・ポート・DSCP・方式）しか送れません。
 
 ルールでWAN転送を許可しない限り、ROSの通信はPC内にとどまります。Actionのルール1件は、SendGoal・CancelGoal・GetResult・Feedback・Statusに展開されます。Actionの内部名を利用者が列挙する必要はありません。
 

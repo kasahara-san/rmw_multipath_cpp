@@ -22,26 +22,68 @@ MPTCP is a reliable byte stream even when a ROS publisher uses Best Effort QoS. 
 
 ## Architecture
 
+There are two diagrams. The first shows the path ROS data takes. The second shows what sets up and maintains that path.
+
+### Data path
+
 ```mermaid
 flowchart LR
-  APP1[ROS 2 applications] --> RMW1[rmw_multipath_cpp]
-  RMW1 --> Z1[local Zenoh Router]
-  Z1 --> P1[WAN policy and class flows]
-  P1 --> B{network backend}
-  B --> MPTCP[OpenMPTCProuter / MPTCP]
-  B --> MPQUIC[MQVPN / MPQUIC]
-  MPTCP --> PATHS[enrolled IP paths]
-  MPQUIC --> PATHS
-  PATHS --> B2[peer backend]
-  B2 --> Z2[peer Zenoh Router]
-  Z2 --> RMW2[rmw_multipath_cpp]
-  RMW2 --> APP2[ROS 2 applications]
-  CFG[one JSON5 file per PC] --> RMW1
-  CFG --> P1
-  CFG --> B
-  NM[privileged network manager] --> B
-  NM --> PATHS
+  subgraph ROBOT["Robot PC (OMR Router side)"]
+    RA["ROS 2 nodes<br/>rmw_multipath_cpp"]
+    RZ["Zenoh Router<br/>allow/deny, priority, classes"]
+    subgraph RVM["OMR Router (QEMU VM)"]
+      RSS["Shadowsocks (sslocal)<br/>MPTCP"]
+      RMQ["MQVPN client<br/>MPQUIC"]
+    end
+    RA <-->|"Unix socket"| RZ
+    RZ <-->|"history :28001"| RSS
+    RZ <-->|"command :28000<br/>state :28002"| RMQ
+  end
+  subgraph LINKS["Physical links (now Wi-Fi x2; planned wired x2 + Rajant)"]
+    L1["link 1"]
+    L2["link 2"]
+  end
+  subgraph CONTROL["Control PC (OMR Server side)"]
+    subgraph CNS["OMR Server (nspawn container)"]
+      CSS["Shadowsocks (ssserver)<br/>MPTCP"]
+      CMQ["MQVPN server<br/>MPQUIC"]
+    end
+    CZ["Zenoh Router<br/>allow/deny, delivery"]
+    CA["ROS 2 nodes<br/>rmw_multipath_cpp"]
+    CSS <--> CZ
+    CMQ <--> CZ
+    CZ <-->|"Unix socket"| CA
+  end
+  RSS & RMQ <--> LINKS
+  LINKS <--> CSS & CMQ
 ```
+
+The work is split into two stages.
+
+- **The Zenoh Router decides what is sent and by which transport.** It sorts ROS traffic into classes and gives each class a port, a priority, a DSCP value, and MPTCP or MPQUIC. Traffic that no rule allows stops here and never leaves the PC.
+- **OMR decides which physical link carries each packet.** The kernel scheduler (default) spreads MPTCP, and the MQVPN scheduler (wlb) spreads MPQUIC, across the links.
+
+| Class | Carries | Port | Transport | Priority / DSCP |
+|---|---|---|---|---|
+| command | Services and Actions | 28000 | MPQUIC | 1 / 46 (EF) |
+| history | history Topics (reliable) | 28001 | MPTCP | 1 / 46 (EF) |
+| state | state Topics (best effort) | 28002 | MPQUIC | 3 / 26 (AF31) |
+
+### Configuration and management
+
+```mermaid
+flowchart TB
+  CFG["config/node.json5<br/>the only file a user writes"]
+  CFG -->|"generated when the Router starts"| ZR["Zenoh Router settings<br/>allow rules, priorities, class ports"]
+  CFG -->|"generated when the Router starts"| RS["RMW settings<br/>domain mapping, Router connection"]
+  CFG -->|"sudo ./multipath enroll"| ROOT["root settings<br/>/etc/rmw-multipath"]
+  ZR -->|"class, port, DSCP, transport"| AG["OMR agent (root)"]
+  ROOT --> NM["network services (root)<br/>NIC detection, addressing, peer authentication, path registration"]
+  AG --> OMR["OMR / MQVPN / Shadowsocks"]
+  NM --> OMR
+```
+
+This path carries no ROS messages. It prepares the links and tunnels and rebuilds them when they fail. ROS processes run without root; they can send the OMR agent only fixed-format requests (class, port, DSCP, transport).
 
 Local ROS traffic remains local unless a rule permits WAN transfer. An Action rule expands to SendGoal, CancelGoal, GetResult, Feedback, and Status traffic. Users do not have to list hidden Action endpoints.
 
