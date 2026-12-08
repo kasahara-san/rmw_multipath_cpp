@@ -110,7 +110,7 @@ sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions py
 
 The first build downloads rmw_zenoh, Zenoh and a Rust toolchain into `.deps/` (Internet access and about 6 GB of disk are needed).
 
-Set `ipv4.never-default yes` in NetworkManager on every data path. An interface that holds a default route is treated as management (SSH/Internet) and never carries ROS traffic.
+Prepare one NIC per data path, give it an IP address, and set `ipv4.never-default yes`. See [Preparing data paths](#preparing-data-paths).
 
 **2. Build and pair (both PCs, as the ROS user)**
 
@@ -152,6 +152,68 @@ ros2 run demo_nodes_cpp talker   # any existing ROS 2 node, unchanged
 ```
 
 The Router starts automatically at login. Restart it with `systemctl --user restart rmw-multipath-router`.
+
+## Preparing data paths
+
+Each path that carries ROS traffic (wired, Wi-Fi, Rajant, ...) is one NIC on each PC, so you need one NIC per path. Interfaces used for SSH or the Internet (`omr.management_interfaces`) cannot be data paths. Add USB-Ethernet adapters if you are short of NICs.
+
+### What every data NIC needs
+
+1. **An IP address.**
+2. **No default route (`ipv4.never-default yes`).** An interface with a default route is treated as management (SSH/Internet) and never carries ROS traffic. DHCP normally hands out a default route together with the address, so DHCP paths need this setting too.
+
+| Kind of path | IP address | `never-default yes` |
+|---|---|---|
+| Network with a DHCP server (Wi-Fi or wired behind a router) | Assigned automatically; static also works | Required |
+| Direct PC-to-PC cable | Assign manually (recommended) | Required |
+| Rajant or other mesh radio | Depends on the radio's configuration; assign manually if it has no DHCP | Required |
+
+On paths without a DHCP server, the robot PC's address service falls back to IPv4 link-local (169.254.x.x). Those addresses are hard to predict and make troubleshooting harder, so static addresses are recommended. DHCP addresses can change, so use static addresses as well when `omr.discovery: static` lists IPs in `peers[].addresses`.
+
+### Assigning a static address (nmcli)
+
+A separate subnet per path makes troubleshooting easier. Example:
+
+| Path | Control PC | Robot PC |
+|---|---|---|
+| Wired 1 | 192.168.70.1/24 | 192.168.70.10/24 |
+| Wired 2 | 192.168.71.1/24 | 192.168.71.10/24 |
+| Rajant | 192.168.72.1/24 | 192.168.72.10/24 |
+
+```bash
+nmcli device status                    # find the NIC name (enx..., enp..., ...)
+
+# one profile per path (example: control PC, wired 1); no gateway
+sudo nmcli connection add type ethernet ifname <NIC> con-name multipath-wired1 \
+  ipv4.method manual ipv4.addresses 192.168.70.1/24 \
+  ipv4.never-default yes ipv6.method disabled
+sudo nmcli connection up multipath-wired1
+```
+
+To keep a DHCP address (for example on Wi-Fi), only remove the default route from the existing profile:
+
+```bash
+sudo nmcli connection modify "<profile>" ipv4.never-default yes
+sudo nmcli connection up "<profile>"
+```
+
+When a NIC is plugged in, NetworkManager may auto-create a DHCP profile ("Wired connection 1", "Profile 1", ...). If it becomes active, the static address and the no-default-route setting are lost. Find it with `nmcli connection show` and remove it with `sudo nmcli connection delete "<name>"`.
+
+### Checking
+
+```bash
+ip -br addr              # every data NIC has an address
+ip route                 # no data NIC appears on a default line
+ping 192.168.70.10       # the peer answers on each path
+```
+
+### Updating node.json5
+
+- `omr.interfaces`: list all data NIC names (both PCs).
+- `peers[].addresses`: the **peer's** IPs. Optional with the default `omr.discovery: multicast`; required with `static`.
+- `application_address`: the address inside the OMR tunnel. Do not change it when paths change.
+
+After changing paths, rerun `sudo ./multipath omr-server ...` on the control PC and `sudo ./multipath enroll` on both PCs. On the robot PC, also edit the NIC lists in `/etc/multipath/addressing.json` and `/etc/multipath/omr-links.json` by hand (there is no single command for this yet).
 
 ## Parameters
 

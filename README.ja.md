@@ -110,7 +110,7 @@ sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions py
 
 初回のビルドでは、rmw_zenoh、Zenoh、Rustツールチェーンを `.deps/` にダウンロードします（インターネット接続と約6 GBの空き容量が必要）。
 
-データ用の回線は、NetworkManagerで `ipv4.never-default yes` にしておきます。デフォルトルートを持つ回線は管理用（SSH・インターネット）とみなされ、ROSの通信には使われません。
+データ用の回線（NIC）を用意し、IPアドレスを付けて `ipv4.never-default yes` にしておきます。手順は[データ用回線の準備](#データ用回線の準備)を参照してください。
 
 **② ビルドとペアリング（両方のPC、一般ユーザで実行）**
 
@@ -152,6 +152,70 @@ ros2 run demo_nodes_cpp talker   # 既存のROS 2ノードをそのまま起動�
 ```
 
 Routerはログイン時に自動で起動します。再起動は `systemctl --user restart rmw-multipath-router` です。
+
+## データ用回線の準備
+
+ROSの通信を流す回線（有線、Wi-Fi、Rajantなど）は、PCから見るとそれぞれ1つのNICです。回線の数だけNICが必要です。SSHやインターネットに使っている回線（`omr.management_interfaces`）は、データ用には使えません。NICが足りなければ、USB-Ethernetアダプタなどで足します。
+
+### NICごとに必要なこと
+
+どの回線でも、次の2つが必要です。
+
+1. **NICにIPアドレスが付いていること。**
+2. **そのNICにデフォルトルートがないこと（`ipv4.never-default yes`）。** デフォルトルートを持つNICは管理用（SSH・インターネット）とみなされ、ROSの通信には使われません。DHCPはふつうIPと一緒にデフォルトルートも配るので、DHCPの回線でもこの設定は必要です。
+
+| 回線の種類 | IPアドレス | `never-default yes` |
+|---|---|---|
+| DHCPサーバのあるネットワーク（ルータ配下のWi-Fi・有線） | 自動で付く。固定IPにもできる | 必要 |
+| PC同士の直結の有線 | 手で付ける（推奨） | 必要 |
+| Rajantなどのメッシュ無線 | 機器の設定による。DHCPがなければ手で付ける | 必要 |
+
+PC同士の直結のようにDHCPサーバがない回線でも、ロボットPCのアドレス付与サービスは、DHCPで取れなければ IPv4 Link-Local（169.254.x.x）を自動で付けます。ただしアドレスを予測しにくく、問題の切り分けが難しくなるため、固定IPを推奨します。DHCPで配られたIPは変わることがあるため、`omr.discovery: static` で `peers[].addresses` にIPを書く場合も、固定IPにしておきます。
+
+### 固定IPを付ける（nmcli）
+
+回線ごとにサブネットを分けると、問題の切り分けが楽になります。例:
+
+| 回線 | 管制PC | ロボットPC |
+|---|---|---|
+| 有線1 | 192.168.70.1/24 | 192.168.70.10/24 |
+| 有線2 | 192.168.71.1/24 | 192.168.71.10/24 |
+| Rajant | 192.168.72.1/24 | 192.168.72.10/24 |
+
+```bash
+nmcli device status                    # NIC名を確認する（enx… / enp… など）
+
+# 回線ごとに1つ作る（例: 管制PCの有線1）。ゲートウェイは指定しない
+sudo nmcli connection add type ethernet ifname <NIC名> con-name multipath-wired1 \
+  ipv4.method manual ipv4.addresses 192.168.70.1/24 \
+  ipv4.never-default yes ipv6.method disabled
+sudo nmcli connection up multipath-wired1
+```
+
+Wi-Fiなどで、DHCPのIPをそのまま使う場合は、既存のプロファイルにデフォルトルートを持たせない設定だけを加えます:
+
+```bash
+sudo nmcli connection modify "<プロファイル名>" ipv4.never-default yes
+sudo nmcli connection up "<プロファイル名>"
+```
+
+NICを挿すと、NetworkManagerがDHCPのプロファイル（「有線接続 1」「Profile 1」など）を自動で作ることがあります。このプロファイルが有効になると、固定IPやデフォルトルートなしの設定が外れます。`nmcli connection show` で探し、`sudo nmcli connection delete "<名前>"` で削除します。
+
+### 確認
+
+```bash
+ip -br addr              # 各NICにIPが付いているか
+ip route                 # default の行に、データ用のNICが出てこないこと
+ping 192.168.70.10       # 回線ごとに、相手PCに届くか
+```
+
+### node.json5 への反映
+
+- `omr.interfaces`：データ用のNIC名をすべて書きます（両方のPC）。
+- `peers[].addresses`：**相手PCの**IPを書きます。`omr.discovery` が既定の `multicast` なら省略できます。`static` のときは必須です。
+- `application_address`：OMRトンネル内のアドレスです。回線を変えても書き換えません。
+
+回線を変えたら、管制PCで `sudo ./multipath omr-server ...` を、両方のPCで `sudo ./multipath enroll` を再実行します。ロボットPCでは、`/etc/multipath/addressing.json` と `/etc/multipath/omr-links.json` のNIC一覧も手で直します（まだ1コマンドで更新できません）。
 
 ## パラメータ
 
