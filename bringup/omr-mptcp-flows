@@ -1,0 +1,139 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Only this root enrollment supplies credentials, destination and proxy port pool.
+# The unprivileged request supplies class ID, delegated application port and DSCP.
+set -e
+. /usr/share/libubox/jshn.sh
+umask 077
+directory=/etc/multipath/class-proxies
+runtime=/var/run/multipath-class-proxies
+mkdir -p "$directory" "$runtime"
+exec 9>"$runtime/lock"
+flock -x 9
+target=$(uci -q get multipath.application.destination)
+input=$(uci -q get multipath.application.input_interface)
+approved=$(uci -q get multipath.application.ports)
+base=$(uci -q get multipath.mptcp.base_configuration)
+server_port=$(uci -q get multipath.peer_admission.tcp_port)
+first=$(uci -q get multipath.mptcp.local_port_start)
+last=$(uci -q get multipath.mptcp.local_port_end)
+case "$base" in /etc/multipath/*.json) ;; *) exit 2;; esac
+case "$input" in ''|*[!a-zA-Z0-9_.:-]*) exit 2;; esac
+[ "${#input}" -le 15 ] || exit 2
+[ "$(printf '%s\n' "$target" | awk -F. 'NF==4 && $0~/^[0-9.]+$/ && $1>=1 && $1<=223 && $1!=127 && !($1==169 && $2==254) && $2<=255 && $3<=255 && $4<=255 {print "yes"}')" = yes ] || exit 2
+for value in "$server_port" "$first" "$last"; do
+    case "$value" in ''|*[!0-9]*) exit 2;; esac
+    [ "$value" -ge 1024 ] && [ "$value" -le 65535 ] || exit 2
+done
+[ "$last" -ge "$first" ] && [ "$((last-first))" -ge 63 ] || exit 2
+payload=$(cat)
+[ "${#payload}" -le 16384 ] || exit 2
+json_load "$payload"; json_get_keys fields
+[ "$fields" = flows ] || exit 2
+json_select flows; json_get_keys entries
+pending="$runtime/flows.pending"; : > "$pending"
+used=''; apps=''; names=''; count=0
+for entry in $entries; do
+    json_select "$entry"; json_get_var identifier id; json_get_var port port; json_get_var dscp dscp
+    json_get_keys fields
+    [ "$(printf '%s\n' $fields | sort | tr '\n' ' ')" = 'dscp id port ' ] || exit 2
+    case "$identifier" in ''|*[!a-zA-Z0-9_-]*) exit 2;; esac
+    [ "${#identifier}" -le 48 ] || exit 2
+    for value in "$port" "$dscp"; do case "$value" in ''|*[!0-9]*) exit 2;; esac; done
+    [ "$dscp" -le 63 ] || exit 2
+    case " $approved " in *" $port "*) ;; *) exit 2;; esac
+    case " $apps " in *" $port "*) exit 2;; esac
+    case " $names " in *" $identifier "*) exit 2;; esac
+    localport=$((first+port%(last-first+1)))
+    while :; do
+        case " $used " in *" $localport "*) localport=$((first+(localport-first+1)%(last-first+1)));; *) break;; esac
+    done
+    used="$used $localport"; apps="$apps $port"; names="$names $identifier"
+    printf '%s %s %s %s\n' "$identifier" "$localport" "$dscp" "$port" >> "$pending"
+    count=$((count+1)); [ "$count" -le 64 ] || exit 2
+    json_select ..
+done
+owner="$target $input $first $last $server_port $base"
+if [ -f "$directory/owner" ]; then
+    [ "$(cat "$directory/owner")" = "$owner" ] || exit 3
+else
+    ! nft list table ip multipath_mptcp >/dev/null 2>&1 || exit 3
+    [ ! -e "$directory/flows" ] || exit 3
+    # No pre-existing listeners may be adopted into this delegated pool.
+    ! ss -H -lnt | awk -v a="$first" -v b="$last" '{n=split($4,p,":"); if(p[n]>=a && p[n]<=b)found=1} END{exit !found}' || exit 3
+    printf '%s\n' "$owner" > "$directory/owner"
+fi
+# Keep the selected address while its authenticated lease remains present.
+json_load "$(cat /etc/multipath/mqvpn-paths.json)"; json_select paths; json_get_keys paths
+selected=''; prior=$(cat "$runtime/server" 2>/dev/null || true)
+for entry in $paths; do
+    json_select "$entry"; json_get_var address address; json_select ..
+    case "$address" in 169.254.*) ;; *) exit 2;; esac
+    [ -n "$selected" ] || selected=$address
+    [ "$address" != "$prior" ] || selected=$prior
+done
+# A local refused connection is fail-closed while scouting/authentication waits.
+[ -n "$selected" ] || selected=127.0.0.1
+effective="$runtime/flows.effective"
+: > "$effective"
+while read -r identifier localport dscp port; do
+    endpoint=$selected
+    if [ "$selected" != 127.0.0.1 ] && [ -r "$directory/$identifier.json" ] &&
+       [ -r "$directory/flows" ] &&
+       awk -v id="$identifier" -v p="$localport" -v d="$dscp" '$1==id && $2==p && $3==d {found=1} END {exit !found}' "$directory/flows" &&
+       [ -n "$(ss -H -tn state established "sport = :$localport")" ]; then
+        # A connected MPTCP flow already knows the peer's other addresses.
+        # Changing its primary on a one-path loss would restart sslocal and
+        # defeat native failover. New/idle classes can use the live primary.
+        json_load "$(cat "$directory/$identifier.json")"
+        json_get_var previous_endpoint server
+        [ -z "$previous_endpoint" ] || endpoint=$previous_endpoint
+    fi
+    printf '%s %s %s %s %s\n' "$identifier" "$localport" "$dscp" "$port" "$endpoint" >> "$effective"
+done < "$pending"
+signature="$(sha256sum "$effective" "$base" | cut -d' ' -f1 | tr '\n' ' ')"
+if [ "$(cat "$runtime/signature" 2>/dev/null || true)" = "$signature" ] &&
+        { [ "$count" = 0 ] || nft list table ip multipath_mptcp >/dev/null 2>&1; }; then
+    printf '{"ok":true,"state":"CLASS_FLOWS_CONFIGURED","flows":%s,"changed":false,"delivery":"UNMEASURED"}\n' "$count"
+    exit 0
+fi
+batch="$runtime/nft.pending"; : > "$batch"
+if nft list table ip multipath_mptcp >/dev/null 2>&1; then
+    echo 'delete table ip multipath_mptcp' >> "$batch"
+fi
+if [ "$count" -gt 0 ]; then
+    cat >> "$batch" <<EOF
+add table ip multipath_mptcp
+add chain ip multipath_mptcp prerouting { type nat hook prerouting priority -101; policy accept; }
+EOF
+fi
+while read -r identifier localport dscp port endpoint; do
+    json_load "$(cat "$base")"
+    json_add_string server "$endpoint"; json_add_int server_port "$server_port"
+    json_add_string local_address 0.0.0.0; json_add_int local_port "$localport"
+    json_add_string protocol redir; json_add_string mode tcp_only
+    json_add_boolean mptcp 1
+    json_dump > "$directory/$identifier.pending"
+    if ! cmp -s "$directory/$identifier.pending" "$directory/$identifier.json"; then
+        mv "$directory/$identifier.pending" "$directory/$identifier.json"
+    else rm -f "$directory/$identifier.pending"; fi
+    echo "add rule ip multipath_mptcp prerouting iifname \"$input\" ip daddr $target tcp dport $port counter redirect to :$localport" >> "$batch"
+done < "$effective"
+include=/usr/share/nftables.d/chain-pre/mangle_output/81-multipath-shared-dscp.nft
+mkdir -p "${include%/*}"
+label=multipath-shared-mptcp-dscp
+nft -a list chain inet fw4 mangle_output | sed -n "/comment \"$label\"/s/.*# handle \([0-9][0-9]*\).*/\1/p" |
+    while read -r handle; do echo "delete rule inet fw4 mangle_output handle $handle"; done >> "$batch"
+if [ "$count" -gt 0 ]; then
+    echo "insert rule inet fw4 mangle_output tcp dport $server_port counter return comment \"$label\"" >> "$batch"
+fi
+[ ! -s "$batch" ] || { nft -c -f "$batch"; nft -f "$batch"; }
+if [ "$count" -gt 0 ]; then
+    printf 'tcp dport %s counter return comment "%s"\n' "$server_port" "$label" > "$include"
+else rm -f "$include"; fi
+cut -d' ' -f1-3 "$pending" > "$directory/flows.pending"
+mv "$directory/flows.pending" "$directory/flows"
+/etc/init.d/multipath-class-proxies reload
+printf '%s\n' "$selected" > "$runtime/server"
+printf '%s\n' "$signature" > "$runtime/signature"
+printf '{"ok":true,"state":"CLASS_FLOWS_CONFIGURED","flows":%s,"changed":true,"delivery":"UNMEASURED"}\n' "$count"

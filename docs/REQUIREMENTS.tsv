@@ -1,0 +1,48 @@
+id	requirement	implementation	validation	evidence_or_limit
+1	One user JSON5 per PC	IMPLEMENTED	PASS	schema v3 strict loader, generic references, and isolated application samples
+2	One Zenoh Router per PC	IMPLEMENTED	PASS	user systemd units and duplicate lock; one live Router each
+3	No Relay or Web GUI	IMPLEMENTED	PASS	final launcher starts Router and optional heatmap only
+4	Control OMR Server / robot OMR Router	IMPLEMENTED	PASS	final physical role-correct deployment
+5	MPTCP and MPQUIC owned by OMR	IMPLEMENTED	PASS	physical outer payload on both paths for each backend
+6	No independent production MQVPN	IMPLEMENTED	PASS	production omr_shared profile; MQVPN/XQUIC is OMR-owned
+7	One MPQUIC process/TUN per peer	IMPLEMENTED	PASS	physical shared process/TUN and two active paths
+8	One control to multiple robots	IMPLEMENTED	PASS	multi-robot config and two isolated virtual robot namespaces
+9	Multi-robot simultaneous experiment	IMPLEMENTED	PARTIAL	virtual simultaneous Service/Action/pose PASS; second physical robot unavailable
+10	Automatic path discovery/authentication	IMPLEMENTED	PASS	two physical IDs, mTLS bidirectional, candidate expiry
+10.1	Healthy path lease stability	IMPLEMENTED	PASS	12-second lease; two selected paths remained for continuous 20-second observation
+11	Path add/remove/recover	IMPLEMENTED	PASS	one/all-path, real USB-driver detach/rebind and VPN process recovery
+12	Local traffic stays local	IMPLEMENTED	PASS	local peer path and local nodes during WAN outage
+13	Default-deny WAN ACL	IMPLEMENTED	PASS	private graph, service and payload blocked; local use preserved
+14	Topic/Service/Action policy	IMPLEMENTED	PASS	full physical generic ROS and Action expansion
+15	Class port/DSCP/priority separation	IMPLEMENTED	PASS	three live class links, DSCP/tc virtual captures
+16	Reliable/Best Effort separation	IMPLEMENTED	PASS	Reliable TCP classes and MPQUIC UDP Best Effort
+17	Frequency and bandwidth control	IMPLEMENTED	PARTIAL	30 Hz cap and virtual CAKE PASS; full physical matrix not run
+18	Heatmap JSON5 ON/OFF	IMPLEMENTED	PASS	live SQLite/CSV/OperaSimVR; disabled mode inert
+19	Reduced process/config/dependency model	IMPLEMENTED	PASS	one Router, no Relay/GUI, one shared MPQUIC, one JSON5
+20	Real/simulation integration	IMPLEMENTED	PARTIAL	physical ROS and local MoveIt PASS; Nav2 simulator movement NOT_RUN
+20.1	Independent RMW identifier/load	IMPLEMENTED	PASS	rmw_multipath_cpp identifier, loader and 16/16 header contract
+20.1	C++/Python Topic/Service/Action/CLI	IMPLEMENTED	PASS	final smoke plus physical churn
+20.1	Reliable/BestEffort/Transient Local	IMPLEMENTED	PASS	guard v25 recovery plus post-recovery churn and physical payload report
+20.2	Same-PC and cross-PC communication	IMPLEMENTED	PASS	local direct peer and two physical PCs
+20.3	Single physical path	IMPLEMENTED	PASS	one-path fault left the other path functional
+20.3	Physical OMR MPTCP	IMPLEMENTED	PASS	6,422,528 ROS bytes; DSS payload on both paths; prior MP_JOIN capture
+20.3	Physical OMR MPQUIC	IMPLEMENTED	PASS	5,439,488 ROS bytes; encrypted UDP on both paths
+20.3	Mixed MPTCP+MPQUIC	IMPLEMENTED	PASS	one v14 interval verified ROS payload through both backends
+20.3	STREAM and DATAGRAM	IMPLEMENTED	PASS	reliable TCP and Best Effort UDP Router lanes
+20.4	Physical multicast/auth discovery	IMPLEMENTED	PASS	mTLS candidate discovery with two distinct physical IDs
+20.5	One-path failover	IMPLEMENTED	PASS	Service/Action/Cancel and raw payload; stable processes
+20.5	All-path recovery	IMPLEMENTED	PASS	15.699 s loss; 2->0->2 auth paths; local survival and WAN recovery without restart
+20.5	Reboot/start order	IMPLEMENTED	PARTIAL	robot OS reboot and Router-before-OMR PASS; control cold reboot NOT_RUN
+20.6	Transactional rollback	IMPLEMENTED	PASS	fingerprint and port rejection, prior state/ROS preserved
+20.7	Topic/Service/Action ACL	IMPLEMENTED	PASS	physical deny-by-default probes
+20.7	Frequency/bandwidth/priority	IMPLEMENTED	PARTIAL	frequency and virtual priority/DSCP PASS; full physical benchmark NOT_RUN
+20.8	Nav2 all three Actions/movement	CONFIGURED	NOT_RUN	no confirmed simulator; movement Goal intentionally not sent
+20.8	MoveIt 2 planning	IMPLEMENTED	PASS	Panda mock components, Service and MoveGroup Action
+20.9	Router/VPN process recovery	IMPLEMENTED	PASS	both Router restart and native MQVPN SIGKILL recovery
+20.10	Measurement/heatmap	IMPLEMENTED	PASS	14 DB and 14 OperaSimVR rows, CSV, no dummy base
+21	Performance comparison matrix	TEST_TOOLS_PRESENT	PARTIAL	priority trials and backend payload proof; full fair matrix NOT_RUN
+22	Security/root separation	IMPLEMENTED	PASS	root enrollment/socket UID/delegation/TLS/secret scan
+23	Rollback to existing system	IMPLEMENTED	PASS	system default unchanged; legacy sources/resources retained
+24	x86_64	IMPLEMENTED	PASS	both physical PCs built and tested
+24	aarch64	IMPLEMENTED	NOT_RUN	no current reachable aarch64 build host
+25	Class-link protocol state	IMPLEMENTED	PASS	guard v25 control state, endpoint retry, peer-generation recovery, direct-context recovery, atomic WAN-peer recovery, full keys/correlation/ACL teardown

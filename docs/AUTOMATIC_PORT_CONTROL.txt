@@ -1,0 +1,66 @@
+HISTORICAL V2 NOTE — not the schema-v3 runtime. See REVIEW_BUNDLE.txt.
+
+自動ポート交渉 / 2026-12-02 staging実装・実環境検証
+
+対象は新しいshared OMR backendである。日常運用のproduction backendは、この時点では
+旧LegacyAdapter Directを維持している。本資料のPASSをproduction切替済みとは解釈しない。
+
+目的
+
+通信クラスに固定ポートを仮定せず、両端で許可された範囲から、実際の待受socketとの競合を
+避けて割り当てる。予約だけでfirewallを開かず、普通ユーザーのRMW Routerが本当に待受を
+開始した後にだけ、認証済みpeerと該当ポートの通信を期限付きで許可する。
+
+実装
+
+- control/multipath/port_control.py
+  root所有のServerPortsがowner UUID、boot ID、証明書writer、port pool、期限を管理する。
+  pendingとactive leaseを分離し、期限切れの過去割当ては候補のhintにだけ使用する。
+- 実競合検査
+  TCPとUDPを実bindしてOS上の競合を確認する。Reliable classはTCP、Best Effortまたは
+  inherit classはTCP graph laneとUDP payload laneの両方が空いている必要がある。
+- 実listener証明
+  /proc/net/tcp、/proc/net/udpのinode、委譲した普通ユーザーUID、root配備済み
+  rmw_zenohd ELFを照合する。pending予約だけではcommitできない。
+- root API
+  既存のNIC bind済みHTTPS/mTLSへ ports-capabilities、reserve、commit、renew、release、
+  statusを追加した。要求から実行ファイル名、UID、firewall table名を受け取らず、root profileに
+  固定した委譲だけを使う。
+- kernel admission
+  server namespaceのFORWARDと、OMR/MQVPN自身が生成するOUTPUTを別に制御する。
+  rootが委譲した宛先とpoolだけを対象に、TCP/UDPのactive setを10秒TTLで更新する。
+  ほかの通信へ包括的なdrop policyを置かない。
+- Controller順序
+  Local Relay起動、相手とのポリシー同期、listener commit、両kernel pathのreadback、WAN
+  Gateway起動の順にした。これによりWAN接続が許可前に失敗した接続を保持する問題を防ぐ。
+  lease更新と回復で別ポートになった場合はPORT_REALLOCATION_REQUIREDとして再同期する。
+- rollback
+  apply失敗時は以前のポートへ戻す。終了時はremote leaseをreleaseし、root helperの所有する
+  routing、QoS、admissionを撤去する。release確認不能ならTTL経過前に解放済みとは表示しない。
+
+検証
+
+- Python単体試験: 84 PASS。うちport controlは8件で、実子processのTCP/UDP listener、
+  bind競合、owner分離、boot/expiry、UID/ELF、BEの2 lane、無効要求の非変更、freshな
+  FORWARD/OUTPUT/namespace readback gateを確認した。
+- shared-ports-live-v7: root fixtureで外来listenerが29522を占有する状態から、別ポートを割当て、
+  実x86_64/aarch64 RMWのTopic、Service、Action全5通信、Transient Local、Best Effort、
+  private遮断を確認した。FORWARDはTCP 3 port、UDPはBE class 1 portだけ、OUTPUTも同じ
+  active setを実nft JSONで確認した。終了後はsetが空になった。
+- shared-ports-coordinated-v1: root fixtureによる事前予約を使わず、通常のControllerが
+  競合したcommands port 29522を29550へ再割当てした。events=29545、sensors=29521。
+  管制側とVM側の生成policyが完全一致し、Service sum 42、Action Goal/Feedback/Status/
+  Result/Cancel、Best Effort 3 message、Transient Local、private graph/service/payload遮断を
+  PASSした。終了後remote leaseはRELEASED、admitted_portsは空、外来listenerは生存した。
+
+境界
+
+deliveryとkernel admissionは別の観測である。kernel statusはKERNEL_APPLIEDを示してもROS到達を
+保証しないため、上記では実ROS試験を別に実施した。試験は独立graphとstaging backendであり、
+IC120/Nav2、混雑下QoS、production GUI、電源再投入は別途回帰が必要である。無瞬断、無損失、
+最大遅延保証とは表現しない。
+
+管理SSHも、rootが相互TLSで証明したpeer_management_pathsから送信NIC・送信元IP・相手IPを
+選び、OpenSSHの-B/-bと既存HostKeyAlias pinを併用する。初回導入時は相手普通ユーザーで
+bringup/authorize-peer-management.pyを実行し、対象fingerprintの既存restrict/from entryだけへ
+169.254.0.0/16を追加できる。unrestricted key、forced-command key、別fingerprintは変更しない。

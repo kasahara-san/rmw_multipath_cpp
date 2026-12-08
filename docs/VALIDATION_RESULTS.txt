@@ -1,0 +1,308 @@
+rmw_multipath_cpp VALIDATION RESULTS
+Generated: 2026-12-07 JST
+Current evidence root: evidence/four-path-20261207
+Earlier redesign evidence root: evidence/redesign-final-omr-physical-20261206-1625
+Status vocabulary: PASS, FAIL, PARTIAL, SKIP, NOT_RUN, UNSUPPORTED.
+A generated config, running process, open socket or displayed path is not counted
+as payload delivery. Historical failed attempts are retained in evidence.
+
+0B. PHYSICAL PERFORMANCE MATRIX, 2026-12-07
+
+PASS  Three-path MPTCP and MPQUIC each delivered 19.93--19.97 Mbps from a
+      20-Mbps Reliable ROS workload in normal, Wi-Fi 1 10-Mbps shaping,
+      one-way 100-ms/20-ms-jitter/20%-loss, and 12-second Wi-Fi 1 outage
+      conditions. Each mode completed Service 10/10 and Action 20/20 in every
+      condition; no one-second zero-Goodput outage bucket occurred.
+PARTIAL Direct TCP over Wi-Fi 1 delivered 0.390 Mbps in the one-run normal
+      trial and Single-path MQVPN/QUIC delivered 6.028 Mbps. Both saturated
+      under the same offered load and had Action/Topic failures. Direct TCP
+      recovered after the scheduled outage; Single QUIC did not resume Topic
+      delivery during at least 15 seconds after restoration.
+FAIL  Direct TCP and Single QUIC both delivered 0.013 Mbps and zero successful
+      Service/Action operations with one-way 100-ms delay plus 20% loss.
+PASS  The new network-impair CLI resolves only authenticated OMR physical IDs,
+      refuses management/default-route and custom classful qdiscs, supports
+      per-path rate/delay/jitter/loss and restores stock fq_codel. All final
+      netem state was removed and both normal Router configs were restored.
+PARTIAL Each condition was run once. Direct normal performed worse than its
+      10-Mbps-shaped run, so improvement percentages include run-to-run radio
+      and queue variation and are not protocol-capacity claims. CPU/RSS has an
+      idle-baseline and Direct-evaluation-Router bias. The 40-Mbps and repeated
+      statistical trials are NOT_RUN.
+      Exact report: docs/PERFORMANCE_EVALUATION_20261207.txt
+      Raw/CSV/graphs: evidence/performance-evaluation-20261207/
+
+0A. FOUR-PATH EXTENSION, CURRENT RESULT
+
+PASS  Current source unit/regression suite: 188/188 on both physical PCs.
+PASS  rmw_multipath_cpp release build completed on both current x86_64 PCs.
+PASS  Wi-Fi 1, Wi-Fi 2 and Rajant are separately mTLS authenticated and selected
+      by the existing OMR Server/Router. One MQVPN client/TUN and one Zenoh
+      Router per PC remain in use.
+PASS  After fixing endpoint-retry duplication, the WAN Router inventory remained
+      exactly TCP 28000, TCP 28001, TCP 28002 and UDP 28002 on both PCs for
+      47.266 seconds. No duplicate connectors appeared.
+PASS  Generic ROS Service=42, Transient Local, live Best Effort Topic, Action
+      Goal/Feedback/Result/Cancel/Status and default-deny ACL passed after the
+      final MQVPN restart without restarting either Zenoh Router or ROS node.
+FAIL  A retained older isolation trial did not return a Transient Local sample
+      published before the path switch to a fresh client. Live Topic, Service
+      and Action still passed. Evidence is in single-path/wifi1-client*.json.
+PASS  Native MPTCP transferred and verified 16,777,216 bytes. Captures contained
+      DSS payload on Wi-Fi 1 (1,411,080 bytes), Wi-Fi 2 (1,733,332 bytes) and
+      Rajant (38,935,080 bytes).
+PASS  MPQUIC reorder was increased from 50 ms/1024 packets to a bounded
+      500 ms/8192 packets. A 50 KiB, 5 Hz trial improved from zero to 48/50
+      received samples. At 100 KiB and 30 Hz, one 40-second publisher emitted
+      119,986,800 serialized bytes; two subscribers created in sequence while
+      it remained active received 15,498,295 and 15,398,306 bytes.
+PASS  Concurrent outer-UDP captures during the final MPQUIC load measured
+      Wi-Fi 1 723,230 bytes, Wi-Fi 2 923,958 bytes and Rajant 4,586,903 bytes.
+      The earlier zero-sample repeated-subscriber FAIL is retained as the
+      pre-fix result in mpquic-repeat-corrected/report.json.
+PASS  USB-driver detach removed Wi-Fi 1, Wi-Fi 2 and Rajant in 4.417, 4.216 and
+      4.616 seconds. Rebind restored them in 12.243, 10.638 and 13.846 seconds.
+PASS  With both Wi-Fi NICs removed together, established Service, Action and
+      Cancel passed over Rajant. Both Wi-Fi paths returned in 11.646 seconds;
+      user Router restart counts stayed zero on both PCs.
+PASS  povo USB tether uses independent mobile egress (198.51.100.20 and later
+      198.51.100.21), and the host plus OMR guest reacquired DHCP in 1.764 s.
+PASS  Exact university gateway mappings exist only for TCP 29991, UDP 57005 and
+      TCP 65281. No broad ROS/Zenoh port range is exposed.
+FAIL  From actual povo mobile data, TCP 29991 and TCP 65281 both timed out after
+      5.005 s. Five UDP 57005 probes produced zero packets on the control PC's
+      university interface. The control PC also has no global university IPv6.
+UNSUPPORTED  The public fourth path, povo-only ROS, four-path MPTCP/MPQUIC and
+      povo payload-continuity tests cannot run in this topology until the
+      university network permits the three exact inbound ports or provides an
+      equivalent public/routed endpoint. No relay/VPS/Tailscale bypass was used.
+NOT_RUN  OperaSim-PhysX/Nav2 was not running and the current peer could not be
+      confirmed as a simulator. No movement Goal was sent.
+
+Current evidence root: evidence/four-path-20261207/
+
+0. CURRENT GUARD V25 SUPPLEMENT
+
+PASS  Guard v25 was built on both physical x86_64 PCs. Each PC passed 180/180
+      Python tests; the control PC also passed the 16/16 installed-header RMW
+      contract and the complete C++/Python/CLI smoke. Evidence is under
+      final/guard-v25/.
+PASS  Guard v25 adds an in-session retry of configured WAN endpoints. The
+      listener detects one-for-one remote client replacement by comparing the
+      complete TCP/UDP locator generation even if the client count stays one.
+      Regression coverage is in test_guard_v25.py and
+      test_launcher_recovery.py.
+PASS  Physical kernel USB-driver detach/rebind was executed for radio 1,
+      radio 2 and both radios together. Both authenticated paths returned in
+      10.101, 11.712 and 12.923 seconds. The control Router PID 744489 and
+      restart count zero were preserved. See
+      final/physical-radio-removal-v15/report.json.
+PASS  The concurrent rmw_multipath_cpp Best Effort run received 1,772 samples.
+      The largest single-path interval was 4.763 s; the largest overall interval
+      was 45.089 s during a measured 28.018 s intentional all-path absence and
+      remained below its 58.018 s bound. Tail gap was 0.051 s. See
+      final/physical-radio-removal-v15/continuity.json.
+PASS  After all detach/rebind trials, a fresh client passed Service=42,
+      Transient Local history, Best Effort, Action Goal/Feedback/Result,
+      Cancel/Status and default-deny ACL. See post-fault-client.json in that
+      directory.
+PASS  Current MoveIt 2 Panda mock plan-only validation passed GetPlanningScene
+      and MoveGroup SUCCEEDED with one Router and no Local Relay. A same-PC
+      large payload trial received 10,485,760 bytes while traced Router I/O was
+      390,818 bytes (ratio 0.029817). See final/guard-v25/moveit-live/ and
+      final/guard-v25/local-p2p-route/.
+PARTIAL Kernel driver detach removes the real USB radios from Linux and is
+      stronger than carrier-down or netem. A person physically extracting and
+      reinserting the USB plugs remains a distinct NOT_RUN operation.
+
+1. SOURCE, BUILD AND RMW IDENTITY
+
+PASS  x86_64 Ubuntu 22.04 / ROS 2 Humble release build on both physical PCs.
+      The current builds are final/guard-v25/build-control.log and
+      final/guard-v25/build-robot.log; installed provenance passed on both PCs.
+PASS  Private pinned Zenoh SDK builds with and without shared memory. Guard v25
+      is ABI-checked and class configurations reject older guards.
+PASS  180 Python unit/integration tests, 0 failures on each PC. The final logs
+      are final/guard-v25/pytest.log and pytest-robot.log.
+PASS  Installed-header ROS RMW common contract: 16/16.
+PARTIAL The unmodified Humble common-test commit passes 14/16. Its two stale
+      null-argument expectations require RMW_RET_ERROR, while the installed
+      Humble RMW headers document RMW_RET_INVALID_ARGUMENT. The implementation
+      follows the installed headers; the header-derived contract run above
+      changes only those expectations and passes 16/16.
+PASS  Independent implementation identifier is rmw_multipath_cpp. C++ and
+      Python Topic in both directions, Topic CLI list/echo, Service, parameter,
+      Action Goal/Feedback/Status/Result/Cancel and Action CLI all passed in
+      final/guard-v25/smoke-rmw.log.
+PASS  Static checks: Python compileall, shell syntax, diff whitespace and source
+      credential scan.
+NOT_RUN Current redesign aarch64 build. No aarch64 host was reachable. An old
+      aarch64 SBOM is not treated as current build evidence.
+
+2. FINAL PHYSICAL TOPOLOGY
+
+PASS  Two x86_64 Ubuntu PCs were connected through two independent physical
+      USB network paths. Control runs the enrolled OMR Server; robot runs the
+      enrolled OMR Router. The OMR roles are not inferred or elected.
+PASS  Exactly one user Zenoh Router service per PC. Root peer-discovery and OMR
+      helpers are not additional Zenoh Routers.
+PASS  Three simultaneous WAN class links were observed after final startup:
+      MPQUIC reliable TCP :28000, MPTCP reliable TCP :28001 and MPQUIC
+      Best-Effort UDP :28002. Both authenticated physical candidates were fresh.
+PASS  One shared native MQVPN/XQUIC process and TUN serves all MPQUIC classes
+      for the peer. MPTCP uses the enrolled OMR Shadowsocks path.
+PASS  Mutual TLS physical peer discovery reported two distinct physical IDs and
+      MTLS_BIDIRECTIONAL authentication.
+
+The OMR status may read DEGRADED because native path validation and ROS delivery
+are deliberately reported as UNMEASURED by the status endpoint. The following
+payload tests provide those separate measurements.
+
+3. PHYSICAL MPQUIC AND MPTCP PAYLOAD
+
+PASS  One v14 capture interval carried verified ROS payload through both
+      backends and both physical USB Wi-Fi paths. See
+      final/physical-protocols-v14/report.json.
+PASS  Reliable Transient Local ROS payload used MPTCP: 50 x 131,072 bytes were
+      published and 49 messages / 6,422,528 bytes were received. MPTCP DSS
+      payload was 1,015,866 bytes on path 50 and 5,807,620 on path 51.
+PASS  Best Effort ROS payload used MPQUIC: 100 x 65,536 bytes were published
+      and 83 messages / 5,439,488 bytes were received. Encrypted MPQUIC outer
+      UDP was 1,394,496 bytes on path 50 and 5,376,132 on path 51.
+PASS  The MQVPN status held one client before and after the interval, and that
+      shared client had two native paths.
+PASS  An earlier current-architecture capture contains MP_JOIN and DSS. The
+      v14 MPTCP connection predated its capture, so the v14 pcap proves DSS
+      payload on both subflows but does not repeat the handshake claim.
+PASS  MPQUIC verified a 51,200-byte payload during a one-path fault.
+PASS  The two transports coexist in the final role-correct OMR deployment.
+PARTIAL This is a functional payload demonstration, not a capacity claim.
+      A previous standalone sustained large-block stream was unstable; the
+      current bounded ROS transfer is not presented as unlimited throughput.
+
+4. FINAL PHYSICAL ROS FUNCTION
+
+PASS  Service result 42, Best Effort Topic, Transient Local history, Action
+      Goal acceptance, Feedback, Result SUCCEEDED, Cancel return=0, canceled
+      status, and status Topic all passed across the physical WAN.
+PASS  Default-deny filtering blocked the private Publisher graph, private
+      Service, parameter Services and private payload while the same entities
+      remained usable locally.
+PASS  Guard v25 keeps Declare/Interest state on the control class, gives each
+      data class independent sequence/defragmentation state, expands complete
+      key expressions, correlates reply/final traffic by remote transport peer,
+      and consumes only undeclarations for declarations denied by ACL. Full
+      Service/history/Best Effort/Action/ACL client churn passed with zero
+      Router unknown token/ID/subscriber errors.
+PASS  Native state-class recovery rebuilt the owning WAN peer transport while
+      preserving Router PIDs. Three injections restored TCP/UDP; the longest
+      sampled class-link absence was 0.051 s. A 75-second concurrent Best
+      Effort stream received 1,200 messages with 0.319 s maximum interarrival
+      and 0.050 s final tail gap. Full clients after recovery and 10/10
+      fresh-client churn passed.
+      See final/context-recovery-v24/. This is retained v24 physical evidence;
+      current v25 adds endpoint retry and peer-generation recovery. This is
+      bounded recovery, not a zero-interruption claim.
+PASS  A separate 300-second physical Best Effort stability run received 4,833
+      messages. Maximum interarrival was 0.346 s and final tail gap 0.051 s.
+PASS  Frequency cap configured at 30 Hz was respected. The observed physical
+      rate was about 16.66 Hz; this proves an upper bound, not a guaranteed rate.
+PASS  Local ROS remained available while WAN paths were unavailable, including
+      a newly started local node.
+
+5. FAULT, RECOVERY AND BOOT ORDER
+
+PASS  One physical data path was administratively disabled and restored while
+      ROS Service/Action/Cancel continued. Router and ROS process IDs were
+      preserved.
+PASS  Both physical data paths received 100% egress netem loss for 15.699 s
+      while radios stayed associated. Authenticated paths changed 2 -> 0 -> 2
+      and reached three consecutive healthy observations 6.551 s after restore.
+      Existing local ROS delivered 311 samples and a new local node delivered
+      99 samples. The WAN stream had a 22.820 s maximum gap and resumed without
+      Router or ROS restart. See final/fault-v14/all-path-v3/report.json.
+PASS  One-path 100% loss changed native MPQUIC paths 2 -> 1 -> 2. During the
+      fault, Service=42, history, Best Effort, Action Goal/Feedback/Result,
+      Cancel/Status and ACL all passed. See fault-v14/one-path-v2/report.json.
+PASS  Native MQVPN client SIGKILL: OpenWrt procd respawned it, both Router WAN
+      links reconnected, and a fresh ROS frequency probe passed. Router and ROS
+      processes were preserved.
+PASS  Both user Router services were restarted while the existing remote ROS
+      server stayed alive; a full Service/Action/QoS/ACL client passed.
+PASS  Robot OS reboot: boot ID changed, root OMR services and user Router
+      auto-started, OMR intent reapplied, and a full fresh ROS client passed.
+PASS  Router-before-OMR boot order: the Router remained running and gained WAN
+      links when OMR appeared. ROS then passed without Router restart.
+PASS  Invalid intent rollback: reused fingerprint with different content and an
+      undelegated port were rejected; prior OMR state and subsequent ROS were
+      preserved.
+PASS  Real USB radios were removed from the kernel by driver detach and then
+      rebound for each path and both paths. See physical-radio-removal-v15/.
+NOT_RUN Literal manual USB plug extraction/reinsertion remains distinct from
+      kernel driver detach, administrative link down and netem.
+NOT_RUN Control-PC OS reboot or two-PC cold-power cycle; rebooting the control PC
+      would terminate this development session. Robot OS reboot is real evidence.
+
+6. PRIORITY, QoS AND POLICY
+
+PASS  Topic, Service and Action rules expand from one JSON5 policy. Action
+      expands to SendGoal, CancelGoal, GetResult, Feedback and Status.
+PASS  ROS publisher/subscriber QoS is not rewritten. WAN reliability, transport,
+      priority, DSCP, queue and frequency policy are separate.
+PASS  Declare/Interest state uses the reliable control class. Explicit data
+      classes own independent sequence/defragmentation state, complete keys and
+      remote-peer request correlation. No Zenoh wire bit is used as class ID.
+PASS  Virtual saturated 5 Mbit/s priority OFF/ON trials completed 20/20 Actions
+      in each case and captured DSCP/tc evidence.
+PARTIAL Priority improves isolation but does not guarantee a maximum latency.
+      A retained precursor with continuous Reliable low-priority traffic had
+      only 70% Action success and demonstrates why low classes must use
+      Best Effort/drop under congestion.
+PARTIAL Full physical comparison matrix across Direct TCP/UDP, single-path QUIC,
+      MPTCP and MPQUIC with identical load, CPU, memory, RTT and loss is not run.
+
+7. MULTI-ROBOT, APPLICATIONS AND VISUALIZATION
+
+PASS  Two independent robot namespaces in isolated virtual PCs simultaneously
+      passed pose, Service and Action communication; remove/re-add isolation
+      also passed.
+PARTIAL A second physical robot PC and simultaneous physical multi-camera load
+      were unavailable.
+PASS  Current Guard v25 local MoveIt 2 Panda mock-component validation passed
+      GetPlanningScene and plan-only MoveGroup SUCCEEDED/error_code=1.
+NOT_RUN OperaSim-PhysX/Nav2 three-Action movement on this redesign. The current
+      physical peer was not confirmed to be a simulator; no movement Goal was
+      sent. NavigateToPose, NavigateThroughPoses and FollowWaypoints therefore
+      remain NOT_RUN rather than inferred from Fibonacci Action tests.
+PASS  Optional heatmap live test stored 14 SQLite rows, 14 revision-aware
+      OperaSimVR rows and CSV output using measured throughput plus pose. It
+      creates no dummy base station. Disabled mode creates no subscriber,
+      database write or OperaSimVR request.
+PARTIAL The live heatmap run used one generic robot; multi-robot storage and
+      export are implemented/tested but were not exercised in OperaSimVR with
+      multiple physical robots.
+
+8. SECURITY AND REPRODUCIBILITY
+
+PASS  Root enrollment uses a fixed schema, root-owned configuration, a private
+      Unix socket and peer UID checks. Runtime users cannot inject arbitrary
+      commands, NICs, routes, credentials or undelegated ports.
+PASS  TLS verification is enabled; private keys and deployment secrets are
+      excluded from versioned source. The final source scan found no supplied
+      workstation passwords or private-key material outside runtime state.
+PASS  The system default RMW is unchanged. Cyclone DDS/Zenoh bridge and legacy
+      resources remain available as rollback paths.
+PASS  systemd user units auto-start one Router per PC; root OMR services own
+      privileged network changes. Ordinary ROS nodes need no root permission.
+
+9. MATERIAL LIMITS
+
+The current redesign is implemented and physically demonstrated on the two
+available x86_64 PCs for three simultaneous direct paths: Wi-Fi 1, Wi-Fi 2 and
+Rajant. OMR-owned MPTCP/MPQUIC, generic ROS Topic/Service/Action/QoS/ACL and
+dynamic recovery are measured. The asymmetric public fourth-path machinery is
+installed, but actual povo-only ROS and simultaneous four-path payload remain
+NOT_RUN until the phone uses cellular data and the university-side exact
+mapped ports are externally reachable. Other explicit limits remain the
+aarch64 rebuild, literal manual USB extraction, control cold reboot, a second
+physical robot, Nav2 movement and the full cross-backend performance matrix.

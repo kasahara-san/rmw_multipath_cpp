@@ -1,0 +1,37 @@
+flowchart LR
+  subgraph C[Control PC]
+    CAPP[ROS 2 applications\nRMW peer sessions]
+    CROUTER[One Zenoh Router\nWAN ACL / class QoS / class links]
+    COMR[Enrolled OMR Server]
+    CAPP <-->|Unix socket / local gossip| CROUTER
+    CROUTER <-->|Allowed class ports only| COMR
+  end
+
+  subgraph R[Robot PC]
+    RAPP[Nav2 / MoveIt 2 / ROS 2 applications\nRMW peer sessions]
+    RROUTER[One Zenoh Router\nWAN ACL / class QoS / class links]
+    ROMR[Enrolled OMR Router]
+    RAPP <-->|Unix socket / local gossip| RROUTER
+    RROUTER <-->|Allowed class ports only| ROMR
+  end
+
+  COMR <-->|MPTCP subflow + shared MPQUIC path| P1[Wi-Fi router 1]
+  COMR <-->|MPTCP subflow + shared MPQUIC path| P2[Wi-Fi router 2]
+  COMR <-->|MPTCP subflow + shared MPQUIC path| P3[Rajant mesh]
+  COMR -.-> BLOCK[University external ingress blocked\nTCP 29991/65281 timeout; UDP 57005 = 0 host packets]
+  BLOCK -.-> P4[Internet]
+  P1 <-->|Both enrolled backends| ROMR
+  P2 <-->|Both enrolled backends| ROMR
+  P3 <-->|Both enrolled backends| ROMR
+  P4 <-->|povo mobile data + USB tether| ROMR
+
+  JSONC[One strict JSON5\ncontrol] --> CROUTER
+  JSONC --> COMR
+  JSONR[One strict JSON5\nrobot] --> RROUTER
+  JSONR --> ROMR
+  ROOT[Root-reviewed OMR enrollment] --> COMR
+  ROOT --> ROMR
+  CROUTER -. optional measured samples .-> HEAT[SQLite / CSV / OperaSimVR]
+
+  classDef blocked fill:#ffe2e2,stroke:#b00020,color:#600;
+  class BLOCK blocked;

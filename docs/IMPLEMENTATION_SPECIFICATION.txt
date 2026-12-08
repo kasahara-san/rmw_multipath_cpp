@@ -1,0 +1,451 @@
+rmw_multipath_cpp implementation specification
+Revision: 2026-12-07 / schema_version 3 / Zenoh class guard v25
+
+1. Scope
+
+This document describes the code now under rmw_multipath/. Historical v2
+policy-manager documents are not descriptions of this runtime. The supported
+application interface is ROS 2 Humble plus one JSON5 file per PC.
+
+2. RMW implementation
+
+Package: rmw_multipath_cpp
+Library: librmw_multipath_cpp.so
+Identifier: rmw_multipath_cpp
+Loader selection: RMW_IMPLEMENTATION=rmw_multipath_cpp
+
+prepare_upstream.py verifies the unmodified official rmw_zenoh checkout at
+commit 93828796adeeb0dfd0bae3baffafd741cb322863 and copies its RMW sources into
+the build tree under the independent namespace and package name. The resulting
+library implements the RMW entry points itself. It does not dlopen or forward
+to rmw_zenoh_cpp.
+
+The native differences are applied by checked source transforms:
+
+- package/library/identifier and namespace isolation;
+- local ROS domain to configured logical wire-domain mapping;
+- publisher and query Zenoh priority/express/timeout selection;
+- nonblocking serialized payload and RPC telemetry;
+- Humble API argument checks and the standard rmw_dds_common QoS checker;
+- graph-lifetime ordering and discovery fixes covered by regression tests;
+- bounded Transient Local history queries;
+- one config-aware rmw_zenohd launcher plus the upstream Router core.
+
+A private Zenoh C library and matching generated headers are installed beside
+the RMW. DT_RPATH is $ORIGIN:$ORIGIN/.. so a system vendor library with a
+different extension ABI cannot be loaded through LD_LIBRARY_PATH. The original
+system rmw_zenoh_cpp remains usable in another terminal.
+
+3. Zenoh topology
+
+There is one Router process per PC and no Local Relay. Every ROS process opens
+an upstream peer-mode session. The generated session:
+
+- connects to the one local Router through a Unix socket;
+- listens only on tcp/127.0.0.1:0;
+- enables single-hop Gossip and peer-to-peer autoconnect;
+- disables multicast on the session;
+- never listens on a physical/WAN address.
+
+This permits direct same-PC peer links and prevents a remote PC from connecting
+to an application session. Inter-PC traffic must enter the Router's overlay
+endpoints. The Router enables Gossip locally, disables WAN multicast, and owns
+all WAN ACL, network QoS, downsampling and OMR overlay endpoints.
+
+The Unix socket remains an upstream Router attachment and graph path. A packet
+or socket capture is required to claim that a particular local data sample
+used the direct peer link. The implementation does not promise that every
+local sample always avoids the Router during topology convergence.
+
+4. One JSON5
+
+config.py is the sole public schema loader. Unknown fields, wrong types,
+invalid ROS names/types, duplicate peer/rule IDs, unavailable transports,
+overlay/port collisions, and unsupported Best Effort over MPTCP are rejected
+before apply. Public groups are:
+
+- node: stable ID, explicit server/router role, local and logical domain;
+- peers: peer ID, Zenoh ID, optional addresses/namespaces/transports;
+- zenoh: local socket, query timeout, shared memory, multicast flag;
+- omr: explicit role, interface intent, discovery and transport defaults;
+- communication: defaults, arbitrary classes and Topic/Service/Action rules;
+- monitoring: ordinary measurement switch and interval;
+- visualization.heatmap: independent optional module;
+- security: references to external credentials/state;
+- experiments: Direct and single-path QUIC comparison switches.
+
+Derived values are not user parameters: DSCP, per-class port, Router ID when
+omitted, peer overlay subnet/address/interface, internal MPQUIC port when
+omitted, Action internal names, Router/session JSON5, native RMW policy, OMR
+intent, runtime environment and manifest.
+
+Explicit user values win over defaults. Runtime observations never rewrite the
+source JSON5. OMR root enrollment remains a separate protected file because an
+unprivileged ROS user must not choose credentials, executables or root network
+resources.
+
+5. ROS communication rules
+
+The default WAN permission is deny. A rule names a ROS Topic, Service or
+Action, its ROS type, class, source PC and destination PC. Direction applies to
+data and its reverse interest/query/reply declarations. Required ROS graph and
+liveliness key expressions are admitted only for configured entities.
+
+An Action becomes three Service rules (SendGoal, CancelGoal, GetResult) and two
+server-to-client Topic rules (Feedback, Status). Service/Action classes must be
+Reliable or inherit. The RMW never changes application Reliability, History,
+Durability or Liveliness QoS.
+
+Each arbitrary communication class has Zenoh user priority 1..7, WAN
+reliability intent, MPTCP or MPQUIC, express, queue size, optional frequency,
+bandwidth and timeout. Ports start at 28000 in sorted class-name order and DSCP
+is derived from priority. Equal priority/reliability classes can select
+different transports because transport is an independent class property.
+
+Zenoh applies key-expression ACL, priority/express/congestion overwrite and
+Topic downsampling. OMR selects the transport and physical paths. Linux queue
+control and outer-tunnel classification are root backend responsibilities.
+These layers do not rewrite ROS QoS.
+
+6. OMR ownership and shared MPQUIC
+
+The control PC role is server; robot PCs are routers. There is no server
+election. render-root-v3.py joins one JSON5 with a root-reviewed OMR delegation
+and emits one backend profile per peer plus one OMR-agent enrollment. A
+production profile contains omr_shared and no managed host MQVPN section.
+
+The privileged OMRAgent accepts only a fixed schema over a Unix socket and
+checks SO_PEERCRED. It maps node/peer IDs to root-enrolled backend sockets. It
+does not accept commands, unit names, key paths, arbitrary route tables or
+unregistered interfaces from JSON5.
+
+OMRShared delegates physical NIC discovery, authenticated peer status, native
+MPTCP, MQVPN/XQUIC and path failover to installed OMR resources. It owns only a
+narrow destination rule and application class routing. MPQUIC classes for a
+peer share the existing process/TUN. Adding or removing a physical path does
+not restart that process, TUN, Router or ROS nodes. MPTCP and MPQUIC classes can
+coexist; MPTCP rejects true Best Effort. Scheduler/congestion-control selectors
+are accepted only if the enrolled protocol-control endpoint reports support.
+
+MQVPN WLB may deliver the IP/UDP fragments of one large Best Effort ROS sample
+across paths with different service times. Both client and server therefore
+enable the same bounded receive reorder window: MaxWaitMs=500 and
+CapPackets=8192. It does not change ROS QoS or make the UDP lane reliable. A
+gap may add up to the configured wait, and the packet buffer has a bounded
+larger memory cost. The former 50/1024 values lost camera-sized samples in the
+three-path physical trial.
+
+The former host-managed Managed driver remains for comparison and rollback. It
+is not generated by render-root-v3.py and is not started by rmw_zenohd.
+
+7. Multiple robots
+
+peers is a list and every peer receives deterministic collision-checked
+overlay resources, a separate root backend instance, Router WAN endpoints,
+ACL subject and status. Peer Zenoh IDs prevent one remote Router from taking
+another subject's ACL. Namespace separation is configured per robot; generated
+peer resources and the core RMW contain no application model names. A peer failure affects only its
+backend and WAN links. Direct robot-to-robot mesh is outside scope.
+
+8. Address acquisition and discovery
+
+NetworkManager/OpenWrt supplies DHCP. Avahi autoipd supplies RFC3927 addresses
+when DHCP is absent. The implementation does not contain a DHCP client or a
+custom address-allocation protocol. Per-interface source tables preserve
+overlapping 169.254/16 paths and never replace the management default route.
+
+OMR's physical inventory and the existing Zenoh scouting/certificate path are
+used to associate multiple reachable addresses with one authenticated peer.
+Static peer addresses remain available when multicast is unavailable. A link
+UP flag alone is not a valid path: peer observations have timestamps and TTLs,
+and stale inventory produces UNKNOWN/WAITING rather than CONNECTED.
+The authenticated-path and managed-endpoint lease is 30 seconds so a slow
+four-interface multi-candidate probe cycle does not cause healthy state to
+flap. Local carrier loss is still removed through the fresh L2 inventory.
+Interface-bound static bootstraps avoid wrong-interface retries. Native MQVPN
+active_paths is configuration/session state; physical liveliness is decided
+from fresh, mutually authenticated selected_paths.
+
+9. Lifecycle
+
+rmw_zenohd validates and renders into $XDG_RUNTIME_DIR/rmw_multipath/current,
+flocks router.lock, applies OMR intent with a bounded transaction, publishes a
+TTL-bearing default.json, and execs the upstream Router core. A second launcher
+for the same user fails before duplicate startup. Router SIGINT/SIGTERM exits
+normally. Network apply has prior-state reapply/release behavior at the root
+backend boundary.
+
+Heatmap disabled: no companion process. Heatmap enabled: the launcher starts
+one child, terminates it with the Router, and records only fresh position and
+measured values.
+
+10. Measurement and heatmap
+
+ROS serialized Goodput, NIC byte-rate Throughput, RTT/loss observations and
+unknown capacity are separate fields. Per-path NIC counters are not presented
+as per-path ROS Goodput. Position messages are dynamically imported from the
+configured type and field paths. Stale positions are discarded. SQLite keeps
+every observation and aggregated cells; CSV is exportable; optional HTTP posts
+include the OperaSimVR scenario revision. No dummy base station is generated.
+
+11. Security
+
+ROS nodes and Router run unprivileged. Network mutations run only in enrolled
+root services. Root files must be root owned and not group/world writable.
+Backend sockets check the caller credentials. Credentials are file references,
+not JSON payloads or command-line arguments. Overlay destinations receive an
+unreachable fallback so VPN loss does not silently send them on a physical
+default route. Management interfaces are explicitly excluded.
+
+12. Source layout
+
+ros2_ws/src/rmw_multipath_cpp/  independent RMW and checked upstream patches
+control/multipath/              JSON5/Router runtime, OMR boundary, optional viz
+bringup/                        build, enrollment, services, comparison tools
+examples/                       generic, full reference, and multi-robot JSON5
+samples/ic120/                  optional IC120/Nav2 application sample
+tests/                          generic unit and integration/fault tests
+docs/                           current specification, evidence and limitations
+patches/                        third-party patch records
+
+The current runtime tree contains no source symlink to the old IC120 project.
+Generic measurement and Linux QoS implementations are installed from this
+package itself.
+
+13. Process and configuration counts
+
+Normal per-PC user processes: one Zenoh Router; zero Local Relays; zero GUI.
+Heatmap adds one optional child. The privileged OMR agent and per-peer backend
+are system services and may be shared across user ROS processes. MPQUIC is one
+native process/TUN per peer, independent of communication-class count.
+User-edited runtime files: one JSON5 per PC. First-time root enrollment is a
+separate protected administrative artifact.
+
+14. Route and fault evidence boundaries
+
+The local route test captures loopback TCP and traces every Router read/write
+system call while transferring large ROS payloads. The WAN-isolation test uses
+two independent network namespaces and cuts the generated post-OMR overlay;
+existing and new local nodes remain live and the WAN stream resumes without a
+Router restart. Raw MPTCP and MQVPN/MPQUIC tests use two veth paths and real
+kernel/protocol engines. The v3 priority test uses current generated Router
+configs, ROS Action/Topic traffic, CAKE and pcap on a saturated virtual overlay.
+None of these virtual tests is labeled as a physical role-correct OMR result.
+
+15. CLASS LINK PROTOCOL STATE (GUARD V25)
+
+A Zenoh transport may aggregate several TCP/UDP links for one remote Router.
+The class selector can therefore send equal-priority messages over different
+OMR transports. The private, pinned Zenoh SDK guard version 25 keeps Declare
+and Interest protocol state on the reliable control class. Every explicit data
+class owns independent transport sequence and defragmentation state. Classed
+Push, Request and Response messages carry complete unscoped key expressions.
+Request and Interest correlation is keyed by the remote transport peer so
+replies and payload-free final messages stay on the selected class.
+
+The ingress ACL records only declarations it denied and consumes only their
+matching undeclarations. It does not hide an allowed entity's undeclaration.
+Class metadata falls back to normal selection on local unscoped transports.
+Nothing is added to the Zenoh wire encoding. Both peers must run the matched
+private SDK; multipath_config_check requires guard version 25 when class links
+are enabled. The previous v6/v7 global reliable sequence/reorder design is
+historical and is not the current protocol behavior.
+
+After a long-lived Router face or a native class-link replacement, an upstream
+Router may use its reserved routing-context ID 0 before LinkState convergence.
+Guard v25 recovers ID 0 only from the directly connected Router face; nonzero
+or indirect unknown contexts still fail. Locally sourced data may use that
+verified direct face while its LinkState tree is incomplete. This fallback is
+not used to reflect remotely sourced traffic.
+
+Native class recovery uses the affected class as the trigger. Guard v25 first
+retries the missing configured WAN endpoints inside the existing session. One
+process-global atomic gate permits only one outstanding connector job, and
+locators already present in the current transport are excluded. This prevents
+the recovery monitor from filling max_links with duplicate infinite connector
+jobs. The listener also compares the complete TCP/UDP locator generation, so it detects a
+one-for-one remote client replacement even when the native client count remains
+one. Recovery then rebuilds the owning Zenoh WAN peer transport as one native
+unit and verifies global TCP/UDP class-link restoration for up to 60 seconds.
+This preserves Zenoh face, expression-mapping and sequence consistency; it may
+briefly recover sibling
+classes on the same peer. Three physical recovery injections preserved both
+Router PIDs and restored TCP/UDP. The worst sampled class-link absence was
+0.051 s. A 75-second concurrent ROS Best Effort run received 1,200 messages,
+with a 0.319 s maximum interarrival and a 0.050 s final tail gap.
+This is measured bounded interruption, not a zero-interruption guarantee.
+
+This is transport ordering, not ROS QoS rewriting. Publisher and Subscriber
+QoS profiles remain those created by the ROS application. WAN class priority,
+DSCP, congestion policy, frequency limit and OMR backend are generated from
+the JSON5 policy.
+
+16. CURRENT PHYSICAL CLASS ROUTES
+
+The final Let’s Note profile uses ROS domain 242 on control, 243 on robot and
+logical domain 4242. Its generated paths are:
+
+- command, port 28000, priority 1 / DSCP 46: reliable TCP class over the one
+  shared OMR MPQUIC/XQUIC connection;
+- history, port 28001, priority 1 / DSCP 46: reliable TCP class over OMR Linux
+  MPTCP/Shadowsocks;
+- state, port 28002, priority 3 / DSCP 26: Best Effort UDP class over the same
+  shared OMR MPQUIC/XQUIC connection.
+
+The 2026-12-07 four-path profile enrolls Wi-Fi 1, Wi-Fi 2, Rajant and one
+asymmetric routed Internet path. Control uses wlx020000000a01,
+wlx020000000a02, enp0s31f6 and wlp0s20f3. Robot uses enx020000000b01,
+enx020000000b02, enx020000000b03 and the USB-tether interface
+enx020000000b04. Hardware names occur only in root enrollment and the physical
+example. The reusable policy/RMW code has no dependency on these names.
+
+The first three paths use independent L2 media and authenticated RFC3927
+endpoints inside the existing OMR Server/Router. The fourth path uses DHCP in
+the OMR Router guest, an administrator-enrolled public endpoint on the OMR
+Server, exact UPnP mappings and exact host DNAT for TCP 29991, UDP 57005 and
+TCP 65281. It adds no relay, VPN, TUN, MQVPN process or Zenoh Router. Actual
+povo mobile egress is confirmed, but external packets do not reach the control
+host. The fourth path is therefore UNSUPPORTED in the present university
+network and is not admitted from configuration state alone.
+
+17. START, STATUS, STOP AND ROLLBACK
+
+Manual selection and application start:
+
+  cd /home/common/com_env/rmw_multipath
+  source bringup/activate-rmw.sh /absolute/path/config.json5
+  ros2 run demo_nodes_cpp talker
+
+activate-rmw.sh sources ROS 2 and this workspace, clears inherited DDS and
+plain-rmw_zenoh settings, exports RMW_IMPLEMENTATION=rmw_multipath_cpp and sets
+RMW_MULTIPATH_CONFIG_FILE. The RMW reads node.ros_domain_id from the JSON5; the
+operator does not maintain a duplicate ROS_DOMAIN_ID setting.
+
+Router foreground and service forms:
+
+  ros2 run rmw_multipath_cpp rmw_zenohd
+  bash bringup/install-router-user-service.sh /absolute/path/config.json5
+  systemctl --user enable --now rmw-multipath-router.service
+
+Runtime files are generated below /run/user/$UID/rmw_multipath/current. Check
+the user Router unit, /run/multipath-peer-network/status.json, the OMR L2 status
+and ROS topic/service/action lists separately. Stop with systemctl --user stop
+rmw-multipath-router.service or Ctrl+C for a foreground Router.
+
+The system default RMW was not changed. Stopping this Router and explicitly
+selecting the former RMW in a clean terminal is the rollback. Cyclone DDS,
+Zenoh Bridge and legacy OMR sources/resources remain. The redesign baseline is
+../rmw_multipath-checkpoints/20261206-redesign-baseline.tar.gz.
+
+18. FINAL VERIFIED RESULTS
+
+- release x86_64 builds on both physical PCs;
+- 188 Python tests on both physical PCs and installed-header RMW common
+  contract 16/16;
+- C++ and Python Topic, Service, parameter and complete Action behavior;
+- Guard v25 endpoint retry and remote peer-generation replacement are covered
+  by regression tests; the retry is process-global, skips connected exact
+  locators and held exactly four nonduplicated WAN class links on both PCs for
+  47.266 seconds; earlier v24 class recovery repeated three times plus ten
+  post-recovery client runs with zero failed
+  Service, Topic, Action or ACL checks;
+- 300-second physical Best Effort stability: 4,833 messages, 0.346 s maximum
+  interarrival and 0.051 s final tail gap;
+- default-deny graph, Service and payload filtering while local use survives;
+- ROS MPTCP payload: 6,422,528 bytes received;
+- MPTCP DSS payload: 1,015,866 and 5,807,620 bytes on the two paths;
+- ROS MPQUIC Best Effort payload: 5,439,488 bytes received;
+- MPQUIC UDP: 1,394,496 and 5,376,132 bytes on the two paths;
+- one shared MQVPN client; three native paths are currently reachable;
+- 16,777,216 verified MPTCP bytes with DSS payload on Wi-Fi 1 (1,411,080),
+  Wi-Fi 2 (1,733,332) and Rajant (38,935,080) capture directions;
+- after increasing the bounded MQVPN reorder window from 50 ms/1024 packets to
+  500 ms/8192 packets, two subscribers created sequentially during one
+  100-KiB/30-Hz publisher received 15,498,295 and 15,398,306 serialized bytes;
+- final MPQUIC outer UDP on Wi-Fi 1 (723,230 bytes), Wi-Fi 2 (923,958 bytes)
+  and Rajant (4,586,903 bytes) during a received ROS load;
+- individual live ROS Topic/Service/Action/Cancel PASS on Wi-Fi 1, Wi-Fi 2
+  and Rajant;
+- individual USB-driver removal detected in about 4.2--4.6 s and recovered in
+  10.638--13.846 s after interface-bound bootstrap was added; two simultaneous
+  Wi-Fi removals preserved Service/Action over Rajant and recovered in 11.646 s;
+- USB tether host and OMR-guest DHCP recovery in 1.764 s;
+- one-path 100% loss: Service, Action, Cancel and ACL remain functional;
+- all-path 100% loss: local ROS remains functional and WAN recovers without
+  restarting Router or ROS processes;
+- Router/VPN recovery, robot OS reboot, boot order and rollback tests;
+- virtual multi-robot isolation, local MoveIt 2 and optional live heatmap;
+- physical USB-driver detach/rebind of radio 1, radio 2 and both radios with
+  10.101/11.712/12.923 s recovery, preserved Router PID, 1,772 concurrent
+  messages and a full post-fault ROS client PASS;
+- a current same-PC large-payload trial measured 10,485,760 received bytes,
+  with only 390,818 traced Router I/O bytes (ratio 0.029817), one Router and no
+  Local Relay.
+
+The latest exact reports are physical-protocols-v14/report.json,
+fault-v14/one-path-v2/report.json, fault-v14/all-path-v3/report.json and
+context-recovery-v24/, physical-radio-removal-v15/ and guard-v25/ below
+evidence/redesign-final-omr-physical-20261206-1625/final/.
+
+19. VALIDATION BOUNDARIES
+
+Current aarch64 build, literal manual cable/radio-power removal (kernel USB
+detach/rebind is verified), control-PC cold boot, a second physical robot,
+confirmed OperaSim-PhysX/Nav2 movement and a fair four-backend performance
+matrix remain NOT_RUN or PARTIAL. Rajant hardware and povo mobile egress are
+physically verified. The university-side external ingress blocks the three
+exact OMR ports before they reach the host; the fourth native MPTCP/MPQUIC path
+and four-path payload trial are UNSUPPORTED in this topology.
+The current simulator process was not confirmed, so no movement Goal was sent.
+Administrative 100% packet loss and kernel detach/rebind are each labeled by
+their actual mechanism. Virtual tests and old-architecture results are not
+relabeled as current physical evidence.
+
+20. REVIEW ORDER
+
+Read this file first, then architecture.mmd, VALIDATION_RESULTS.txt,
+LIMITATIONS.txt, REQUIREMENTS.tsv, DEPENDENCIES.txt and COMPARISON.txt. The
+single-file export for external review is REVIEW_BUNDLE.txt.
+
+21. FOUR-PATH EXTENSION (2026-12-07)
+
+The extension keeps the existing OMR Server/Router and the single shared
+MQVPN/TUN. Root peer discovery now accepts an optional interface on a static
+bootstrap. A bootstrap with an interface is probed only from that enrolled
+physical NIC. This removes the Cartesian retry delay that appeared when four
+heterogeneous NICs and several addresses per NIC were present. A successful
+mTLS proof and its root-managed endpoint have a 30-second lease; local carrier
+loss is still removed from selected_paths by the fresh L2 inventory. A
+45-second steady observation on each PC held exactly three reachable physical
+paths with no expired selection. A separate 47.266-second Router inventory
+held exactly four class links on both PCs after endpoint retry deduplication.
+
+The robot OMR link reconciler accepts a root-enrolled routed_dhcp mapping. It
+hot-plugs the USB-tether NIC into the existing OMR Router, changes only the
+specified OpenWrt network section to DHCP/multipath, deletes stale static
+ipaddr/netmask/gateway options and reports guest addresses/gateways. The peer
+path helper installs a gateway route only for the authenticated routed
+provider. Direct RFC3927 validation remains unchanged.
+
+The control routed-ingress helper is separately root enrolled. It reads the
+gateway's private UPnP description URL, creates only the listed port mappings,
+and installs exact nftables DNAT into the existing OMR Server namespace.
+Discovery advertises the observed public IPv4 only while its enrolled parent
+interface is fresh. The robot accepts it only from an enrolled routed-DHCP NIC
+with a non-link-local guest address and gateway. This is the asymmetric pair:
+
+  robot USB tether -> carrier NAT / Internet -> university gateway ->
+  control wlp0s20f3 -> existing OMR Server
+
+The USB path used actual povo egress (198.51.100.20 and later
+198.51.100.21), distinct from university egress 203.0.113.10. TCP 29991 and
+65281 timed out after 5.005 seconds, and five UDP 57005 probes produced zero
+packets on the control university interface despite exact UPnP mappings. The
+control interface also has no global IPv6. Therefore the routed
+code/configuration, mobile DHCP and narrow mapping are implemented and PASS,
+while fourth-path admission and payload are UNSUPPORTED until a university
+administrator supplies the required inbound reachability. No VPS, Tailscale
+data path, relay, broad public listener or second MQVPN was introduced.
+
+Exact current evidence is below evidence/four-path-20261207/. The detailed
+operator-facing record is FOUR_PATH_IMPLEMENTATION_20261207.txt.

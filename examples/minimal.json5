@@ -1,0 +1,37 @@
+// Minimal generic configuration for the server PC.
+{
+  schema_version: 3,
+  node: { id: "control", role: "server", ros_domain_id: 0, logical_domain: 0 },
+  peers: [{
+    id: "robot",
+    zenoh_id: "cd996a636a049b7cf64225fabb928f77",
+    transports: ["mpquic", "mptcp"],
+    interfaces: "auto",
+  }],
+  omr: {
+    role: "server",
+    interfaces: "auto",
+    management_interfaces: [],
+    discovery: "multicast",
+    transports: {
+      mpquic: { enabled: true, scheduler: "wlb", congestion_control: "bbr2" },
+      mptcp: { enabled: true, scheduler: "default", congestion_control: "cubic" },
+    },
+  },
+  communication: {
+    defaults: { class: "reliable" },
+    classes: {
+      reliable: { priority: 2, reliability: "reliable", transport: "mpquic" },
+      telemetry: {
+        priority: 5, reliability: "best_effort", transport: "mpquic",
+        maximum_frequency_hz: 30,
+      },
+    },
+    rules: [
+      { kind: "topic", name: "/demo/chatter", type: "std_msgs/msg/String",
+        class: "telemetry", from: "robot", to: "control" },
+      { kind: "service", name: "/demo/add", type: "example_interfaces/srv/AddTwoInts",
+        from: "control", to: "robot" },
+    ],
+  },
+}

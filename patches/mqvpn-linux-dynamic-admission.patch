@@ -1,0 +1,192 @@
+--- a/src/platform/linux/path_endpoints.h
++++ b/src/platform/linux/path_endpoints.h
+@@ -16,26 +16,23 @@
+  * sans-I/O; native QUIC path challenge/response validates every new path.
+  * Failure is closed when a manifest is configured, including a missing
+  * interface entry. No DNS or untrusted log-derived address is admitted. */
+-static inline int
+-platform_path_endpoint(const char *file, const char *iface,
+-                       struct sockaddr_storage *address, socklen_t *length)
++static inline yyjson_doc *
++platform_path_endpoint_doc(const char *file)
+ {
+-    *length = 0;
+-    if (!file[0]) return 0;
+     int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+-    if (fd < 0) return -1;
++    if (fd < 0) return NULL;
+     struct stat st;
+     if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+         (st.st_mode & 0022) || st.st_size < 2 || st.st_size > 65536) {
+         close(fd);
+         errno = EACCES;
+-        return -1;
++        return NULL;
+     }
+     size_t size = (size_t)st.st_size;
+     char *data = malloc(size);
+     if (!data) {
+         close(fd);
+-        return -1;
++        return NULL;
+     }
+     size_t got = 0;
+     while (got < size) {
+@@ -47,6 +44,48 @@
+     close(fd);
+     yyjson_doc *doc = got == size ? yyjson_read(data, size, 0) : NULL;
+     free(data);
++    return doc;
++}
++
++/* Linux platform slot discovery uses the same protected admission snapshot.
++ * No network identity is taken from interface names: native QUIC still
++ * authenticates the peer and validates every path. */
++static inline int
++platform_path_endpoint_names(const char *file, char names[][16], int capacity)
++{
++    yyjson_doc *doc = platform_path_endpoint_doc(file);
++    if (!doc) return -1;
++    yyjson_val *paths = yyjson_obj_get(yyjson_doc_get_root(doc), "paths");
++    int count = -1;
++    if (!yyjson_is_arr(paths) || yyjson_arr_size(paths) > (size_t)capacity) goto done;
++    count = 0;
++    yyjson_arr_iter it = yyjson_arr_iter_with(paths);
++    yyjson_val *row;
++    while ((row = yyjson_arr_iter_next(&it)) != NULL) {
++        char name[16];
++        if (!yyjson_is_obj(row) ||
++            yyjson_get_len(yyjson_obj_get(row, "interface")) >= sizeof(name) ||
++            json_copy_str(yyjson_obj_get(row, "interface"), name, sizeof(name)) < 0 || !name[0]) {
++            count = -1;
++            goto done;
++        }
++        for (int i = 0; i < count; i++) {
++            if (strcmp(names[i], name) == 0) { count = -1; goto done; }
++        }
++        snprintf(names[count++], 16, "%s", name);
++    }
++done:
++    yyjson_doc_free(doc);
++    return count;
++}
++
++static inline int
++platform_path_endpoint(const char *file, const char *iface,
++                       struct sockaddr_storage *address, socklen_t *length)
++{
++    *length = 0;
++    if (!file[0]) return 0;
++    yyjson_doc *doc = platform_path_endpoint_doc(file);
+     int result = -1;
+     if (!doc) return result;
+     yyjson_val *root = yyjson_doc_get_root(doc);
+--- a/src/platform/linux/netlink_mon.c
++++ b/src/platform/linux/netlink_mon.c
+@@ -101,8 +101,53 @@
+ int
+ netmon_platform_pre_scan(platform_ctx_t *p)
+ {
+-    (void)p;
+-    return 0; /* netlink signals overflow (ENOBUFS); no timer-driven resync */
++    if (!p->path_endpoints_file[0]) return 0;
++    char names[MQVPN_MAX_PATHS][16];
++    int count = platform_path_endpoint_names(p->path_endpoints_file, names, MQVPN_MAX_PATHS);
++    if (count < 0) count = 0; /* invalid or missing admission fails closed */
++    int dropped = 0;
++    for (int i = 0; i < p->n_paths; i++) {
++        platform_path_t *s = &p->paths[i];
++        int admitted = 0;
++        for (int j = 0; j < count; j++)
++            if (strcmp(s->iface, names[j]) == 0) admitted = 1;
++        if (!admitted && s->fd >= 0)
++            dropped += netmon_drop_paths_by_ifname(p, s->iface, MQVPN_PLATFORM_REASON_ADDR_REMOVED);
++    }
++    for (int i = 0; i < count; i++) {
++        int slot = -1;
++        for (int j = 0; j < p->n_paths; j++)
++            if (strcmp(p->paths[j].iface, names[i]) == 0) { slot = j; break; }
++        if (slot >= 0) continue;
++        for (int j = 0; j < p->n_paths; j++) {
++            platform_path_t *s = &p->paths[j];
++            int retained = 0;
++            for (int k = 0; k < count; k++)
++                if (strcmp(s->iface, names[k]) == 0) retained = 1;
++            if (!retained && s->fd < 0 && !s->bind_ctx) { slot = j; break; }
++        }
++        if (slot < 0) {
++            if (p->n_paths >= MQVPN_MAX_PATHS) continue;
++            slot = p->n_paths++;
++            memset(&p->paths[slot], 0, sizeof(p->paths[slot]));
++            p->paths[slot].p = p;
++            p->paths[slot].fd = -1;
++            p->paths[slot].handle = -1;
++        }
++        platform_path_t *s = &p->paths[slot];
++        snprintf(s->iface, sizeof(s->iface), "%s", names[i]);
++        s->recover_failures = 0;
++        s->route_gate_blocked = 0;
++    }
++    /* The previous poll may have registered the first transport before the
++     * first handshake. Ordinary reconnects remain the core's responsibility. */
++    if (mqvpn_client_get_state(p->client) == MQVPN_STATE_IDLE) {
++        mqvpn_path_info_t info[MQVPN_MAX_PATHS];
++        int n = 0;
++        if (mqvpn_client_get_paths(p->client, info, MQVPN_MAX_PATHS, &n) == MQVPN_OK && n > 0)
++            mqvpn_client_connect(p->client);
++    }
++    return dropped;
+ }
+ 
+ /* ================================================================
+--- a/src/platform/linux/platform_linux.c
++++ b/src/platform/linux/platform_linux.c
+@@ -542,6 +542,9 @@
+     }
+ 
+     mqvpn_platform_apply_client_config(lib_cfg, cfg);
++    /* An authenticated path manifest can grow after this client starts.
++     * Negotiate native multipath even while its first admitted NIC is alone. */
++    if (ctx.path_endpoints_file[0]) mqvpn_config_set_multipath(lib_cfg, 1);
+     /* Linux-only knob, deliberately outside the shared bridge (vpn_client.h).
+      * Unconditional: 0 is a meaningful explicit-disable, not "unset". */
+     mqvpn_config_set_udp_gso(lib_cfg, cfg->udp_gso);
+@@ -586,6 +589,7 @@
+     if (platform_paths_open(&ctx, cfg->n_paths, cfg->path_ifaces) < 0) goto cleanup;
+ 
+     /* Register paths with library and create socket events */
++    int admitted_paths = 0;
+     for (int i = 0; i < ctx.n_paths; i++) {
+         platform_path_t *s = &ctx.paths[i];
+ 
+@@ -611,8 +615,11 @@
+         socklen_t selected_peer_len;
+         if (platform_path_endpoint(ctx.path_endpoints_file, s->iface,
+                                    &selected_peer, &selected_peer_len) < 0) {
+-            LOG_ERR("path[%d] endpoint admission failed", i);
+-            goto cleanup;
++            /* Authentication can complete after DHCP/Scouting. Keep the
++             * slot without a socket; the gated native poll will register it. */
++            LOG_INF("path[%d] waiting for authenticated endpoint", i);
++            platform_path_close_socket(s);
++            continue;
+         }
+         bopts.peer_override = (const struct sockaddr *)&selected_peer;
+         bopts.peer_override_len = selected_peer_len;
+@@ -649,6 +656,7 @@
+                     s->iface[0] ? s->iface : "(any)");
+             goto cleanup;
+         }
++        admitted_paths++;
+     }
+ 
+     /* Netlink path recovery accelerator (non-fatal if fails) */
+@@ -674,7 +682,7 @@
+     }
+ 
+     /* Connect */
+-    if (mqvpn_client_connect(ctx.client) != MQVPN_OK) {
++    if (admitted_paths > 0 && mqvpn_client_connect(ctx.client) != MQVPN_OK) {
+         LOG_ERR("client connect failed");
+         goto cleanup;
+     }

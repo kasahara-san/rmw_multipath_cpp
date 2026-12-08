@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "nodes": {
+    "control": {
+      "role": "server",
+      "peers": {
+        "robot": {
+          "omr_shared": {
+            "l2_profile": "/etc/rmw-multipath/omr/server-links.json",
+            "peer_status": "/run/rmw-multipath/peer-status.json",
+            "destination": "10.248.0.2",
+            "local_address": "10.248.0.1",
+            "ports": [28000, 28001],
+            "uplink_interface": "omr-uplink0",
+            "gateway": "10.248.0.254",
+            "route_table": 24001,
+            "rule_priority": 14001,
+            "mptcp": true,
+            "protocol_control": {
+              "peer_profile": "/etc/rmw-multipath/omr/peer.json",
+              "peer_status": "/run/rmw-multipath/peer-status.json"
+            },
+            "port_management": true
+          }
+        }
+      }
+    }
+  }
+}

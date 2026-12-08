@@ -1,0 +1,25 @@
+{
+  "paths": {
+    "wifi1": {
+      "local_networks": ["192.168.50.0/24"],
+      "physical_ids": [
+        "bdc60a88283e338bdda017c8dffd5d7f36a227666d225c0f53d34abc119fd6a8",
+        "901c3f9351135eb0c817debe3a46cc5e7b58c308e36e1a602d38616b95b58d3b"
+      ]
+    },
+    "wifi2": {
+      "local_networks": ["192.168.51.0/24"],
+      "physical_ids": [
+        "f34da63a275552be3e0ab99273fcb3ae21a40a54ae30d814d77d08901af51448",
+        "f01d23f89223e082f540043b82d0e725f71c3e4e83996613c0c5409e82c7f656"
+      ]
+    },
+    "rajant": {
+      "local_networks": ["192.168.62.0/24"],
+      "physical_ids": [
+        "40ce043603eb9eb933d74a40b3475ff5984deeb7dba537a33109423db591896b",
+        "063f63fae6663f2e39c12e76c6ab12fe7e71ea12e244e36b5f6bb3c0f7f88ab7"
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+--- a/src/platform/linux/platform_linux.c
++++ b/src/platform/linux/platform_linux.c
+@@ -248,7 +248,12 @@
+         for (int i = 0; i < p->n_paths; i++)
+             p->paths[i].recover_failures = 0;
+         if (p->ev_status) event_del(p->ev_status); /* pause — reused on reconnect */
+-        if (p->ev_recover) event_del(p->ev_recover);
++        /* Reconnection can outlive all interface events. Keep the native
++         * gated recovery poll alive while a new authenticated endpoint is
++         * still unavailable; otherwise CLOSED_FREE slots cannot acquire a
++         * transport and cli_start_connection can never make progress. */
++        if (new_state == MQVPN_STATE_CLOSED && p->ev_recover)
++            event_del(p->ev_recover);
+         cleanup_killswitch(p);
+         if (p->manage_routes) cleanup_routes(p);
+         mqvpn_dns_restore(&p->dns);
+@@ -657,6 +662,16 @@
+ 
+     /* Tick timer */
+     ctx.ev_tick = event_new(ctx.eb, -1, 0, on_tick_timer, &ctx);
++
++    /* Physical path recovery is independent of having a configured TUN.
++     * Peer admission and routes can become ready without another netlink
++     * event, including before the first successful handshake. */
++    ctx.ev_recover = evtimer_new(ctx.eb, recover_dropped_paths_cb, &ctx);
++    if (!ctx.ev_recover) goto cleanup;
++    {
++        struct timeval tv = {.tv_sec = RECOVER_INTERVAL_SEC};
++        event_add(ctx.ev_recover, &tv);
++    }
+ 
+     /* Connect */
+     if (mqvpn_client_connect(ctx.client) != MQVPN_OK) {

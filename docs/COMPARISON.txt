@@ -1,0 +1,68 @@
+Redesign comparison — measured from 2026-12-06 baseline checkpoint
+
+Metric                         Baseline              Current
+RMW own source                 15 files / 1064 LOC   16 files / 1085 LOC
+control source                 32 files / 6124 LOC   35 files / 8315 LOC
+bringup source                 42 files / 2782 LOC   51 files / 3956 LOC
+tests                          88 files / 7998 LOC   104 files / 10357 LOC
+examples                       9 files / 600 LOC     17 files / 1050 LOC
+normal user JSON files         multiple YAML/env     1 JSON5 per PC
+Zenoh Routers per PC           Local Relay + WAN     1
+Local Relay processes          1                     0
+GUI processes                  1                     0
+MPQUIC processes/TUNs          per class             1 per peer
+
+The checkpoint is ../rmw_multipath-checkpoints/
+20261206-redesign-baseline.tar.gz. Counts include comments and blank lines,
+exclude .deps, build, install, log, evidence and state, and include source and
+configuration suffixes py/c/cpp/h/hpp/rs/sh/json5/service/socket/timer/yaml/mmd.
+The baseline numbers are the retained checkpoint inventory; the current numbers
+were regenerated from this tree on 2026-12-06.
+
+Why source LOC increased
+
+- config.py/router.py/launcher.py implement a strict single-JSON5 schema,
+  deterministic generation, one-Router lifecycle and OMR intent boundary.
+- omr_agent.py/render-root-v3.py add a root-reviewed authorization boundary;
+  arbitrary unprivileged root-network requests are not accepted.
+- optional generic heatmap support was rewritten for dynamic ROS message types,
+  SQLite/CSV history and OperaSimVR revisions.
+- new real tests cover two independent robot namespaces, physical failover,
+  all-path recovery, DHCP renewal, RFC3927 DAD, direct local routing, WAN/local
+  isolation, v3 priority, raw transports and heatmap integration.
+
+The redesign did reduce the operational architecture even though the source
+tree is larger. The old Web GUI implementation, HTML/JS, GUI installer and GUI
+live tests were removed. One Router replaces two Router/Relay processes; one
+shared MPQUIC replaces per-class MQVPN/TUN processes; one JSON5 replaces the
+normal YAML/env/internal-file editing workflow.
+
+The generic measurement and Linux QoS modules are now regular files inside the
+package. Their former symlinks to the sibling IC120 repository were removed, so
+an installed/source bundle no longer depends on that experiment tree.
+
+Remaining source debt
+
+Old YAML policy-manager and host-managed comparison modules remain for rollback
+and Direct/single-path/physical comparison evidence. They are not imported or
+started by the v3 rmw_zenohd path, but they account for much of the 7853 LOC.
+Moving comparison code into a separately installable package remains future
+cleanup. Removing it now would destroy the explicitly required rollback and
+comparison environment.
+
+Upstream patch footprint
+
+The RMW checkout is unmodified. Three checked Python transforms apply native
+RMW differences during build. The private Zenoh SDK records eight patch files
+and exact SHA-256 values in BUILD.json; it reports wire_encoding_changed=false.
+Generated upstream source and third-party source are excluded from own-source
+counts.
+
+Dependency/process result
+
+Normal v3 ROS use needs ROS Humble, the private Zenoh SDK, JSON5 and the
+pre-enrolled OMR service. PyYAML and the legacy manager stack are not used by
+the v3 launcher. Heatmap dependencies are imported only when enabled. The
+normal user process set is one Router, zero Relay, zero GUI; heatmap adds one
+optional child. Root OMR agent/backend services are separate privilege and
+network ownership boundaries.

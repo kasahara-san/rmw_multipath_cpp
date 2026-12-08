@@ -1,0 +1,34 @@
+--- a/zenoh/src/net/runtime/orchestrator.rs
++++ b/zenoh/src/net/runtime/orchestrator.rs
+@@ -893,7 +893,7 @@
+         }
+     }
+ 
+-    async fn peers_connector_retry(
++    pub(crate) async fn peers_connector_retry(
+         &self,
+         peers: Vec<EndPoint>,
+         stop_after_first_connection: bool,
+@@ -1441,11 +1441,17 @@
+             peers.extend(peer.flatten());
+         }
+ 
+-        if peers.contains(&endpoint) && zwrite!(session.endpoints).remove(&endpoint) {
+-            let runtime = session.runtime.clone();
+-            session.runtime.spawn(async move {
+-                let _ = runtime.peer_connector_retry(endpoint).await;
+-            });
++        // Link locators retain priority/reliability metadata, but omit
++        // endpoint-only transport config such as #dscp. Match the locator,
++        // remove the originally configured endpoint, then retry that exact
++        // endpoint with its DSCP config preserved.
++        if let Some(configured) = peers.into_iter().find(|peer| peer.to_locator() == endpoint.to_locator()) {
++            if zwrite!(session.endpoints).remove(&configured) {
++                let runtime = session.runtime.clone();
++                session.runtime.spawn(async move {
++                    let _ = runtime.peer_connector_retry(configured).await;
++                });
++            }
+         }
+     }
+ 

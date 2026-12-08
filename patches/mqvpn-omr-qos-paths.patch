@@ -1,0 +1,1378 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4a12bad..ea1a7a3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -926,6 +926,9 @@ if(BUILD_TESTING)
+     add_executable(test_session tests/test_session.c src/addr_pool.c src/log.c)
+     add_executable(test_dns     tests/test_dns.c     src/platform/linux/dns.c     src/platform/posix/dns_common.c     src/log.c)
+     add_executable(test_route_check tests/test_route_check.c src/platform/linux/route_check.c src/log.c)
++    add_executable(test_path_endpoints tests/test_path_endpoints.c third_party/yyjson/yyjson.c)
++    target_include_directories(test_path_endpoints PRIVATE src include)
++    add_test(NAME test_path_endpoints COMMAND test_path_endpoints)
+     add_executable(test_flow_sched tests/test_flow_sched.c src/flow_sched.c src/log.c)
+     add_executable(test_redundant_tx tests/test_redundant_tx.c src/redundant_tx.c)
+     add_executable(test_status tests/test_status.c third_party/yyjson/yyjson.c)
+diff --git a/formal/oracle/oracle_abs.h b/formal/oracle/oracle_abs.h
+index db19815..280118d 100644
+--- a/formal/oracle/oracle_abs.h
++++ b/formal/oracle/oracle_abs.h
+@@ -448,14 +448,15 @@ oracle_canonical_add_ops(void)
+  * the row in the unit test, through path_invariant_check in both), the
+  * state-entry bookkeeping, ops and ctx.
+  *
+- * 304 is the LP64 size. The pin catches a new field that grows the struct,
++ * ops.set_dscp is an opaque callback, copied/cleared with the other ops;
++ * it never changes the abstract path lifecycle. 312 is the LP64 size. The pin catches a new field that grows the struct,
+  * not one of 4 bytes or less placed in one of its three 4-byte padding holes
+  * (LP64: after local_addr_len, after flags and after recreate_retries): such
+  * a field keeps the size and must be classified here by hand. 32-bit targets
+  * lay the struct out differently, so the pin applies to 64-bit builds only
+  * and the unit test still builds and runs on armhf or i386. */
+-_Static_assert(sizeof(void *) != 8 || sizeof(path_entry_t) == 304,
+-               "path_entry_t is no longer 304 bytes (its LP64 size) - classify the new "
++_Static_assert(sizeof(void *) != 8 || sizeof(path_entry_t) == 312,
++               "path_entry_t is no longer 312 bytes (its LP64 size) - classify the new "
+                "field in formal/oracle/oracle_abs.h");
+ 
+ static inline int
+@@ -483,7 +484,8 @@ static inline int
+ oracle_ops_eq(const mqvpn_path_ops_t *x, const mqvpn_path_ops_t *y)
+ {
+     return x->struct_size == y->struct_size && x->send == y->send &&
+-           x->get_stats == y->get_stats && x->release == y->release;
++           x->get_stats == y->get_stats && x->release == y->release &&
++           x->set_dscp == y->set_dscp;
+ }
+ 
+ /* ─── Dispatch ─── */
+diff --git a/include/libmqvpn.h b/include/libmqvpn.h
+index 7acbf2b..3f33ec7 100644
+--- a/include/libmqvpn.h
++++ b/include/libmqvpn.h
+@@ -137,6 +137,8 @@ typedef struct {
+     /* ctx destructor. NULL = the ctx needs no finalisation (NULL / static /
+      * externally owned). Must NOT close sockets — the platform owns them. */
+     void (*release)(void *ctx);
++    /* Appended under ABI 3: optional, synchronous local packet marking. */
++    int (*set_dscp)(void *ctx, uint8_t dscp);
+ } mqvpn_path_ops_t;
+ 
+ /* Server: one shared transport, sends tagged with a per-connection scope so
+@@ -167,6 +169,8 @@ typedef struct {
+     void (*release_scope)(void *ctx, mqvpn_server_tx_scope_t scope); /* optional */
+     int (*get_stats)(void *ctx, mqvpn_transport_stats_t *out);       /* optional */
+     void (*release)(void *ctx);                                      /* optional */
++    /* Appended under ABI 3: optional, synchronous local packet marking. */
++    int (*set_dscp)(void *ctx, uint8_t dscp);
+ } mqvpn_server_transport_ops_t;
+ 
+ /* ─── Error codes ─── */
+@@ -808,6 +812,8 @@ MQVPN_API int mqvpn_config_set_recv_rate_limit(mqvpn_config_t *cfg,
+  * platforms including Android; no effect on Windows/macOS/iOS. Any nonzero
+  * value is stored as 1. */
+ MQVPN_API int mqvpn_config_set_udp_gso(mqvpn_config_t *cfg, int enabled);
++/* Local seven-priority marking; explicitly excludes batched/GSO sends. */
++MQVPN_API int mqvpn_config_set_dscp_priority(mqvpn_config_t *cfg, int enabled);
+ 
+ /* Clock injection (Android: CLOCK_BOOTTIME, testing: mock clock). xquic's
+  * clock is process-wide: while a client or a server of the process runs,
+diff --git a/include/mqvpn_bind_posix.h b/include/mqvpn_bind_posix.h
+index 9d94092..35b530a 100644
+--- a/include/mqvpn_bind_posix.h
++++ b/include/mqvpn_bind_posix.h
+@@ -41,6 +41,11 @@ typedef struct {
+      * (PMTUD needs it: a probe that does not fit must be lost). When DF
+      * cannot be set, construction fails with MQVPN_ERR_INVALID_STATE. */
+     int dont_fragment;
++    /* Appended under ABI 3. Optional administrator-selected peer for this
++     * path transport; copied at construction. NULL/0 preserves the peer
++     * supplied by the core. Native QUIC still validates the actual path. */
++    const struct sockaddr *peer_override;
++    socklen_t peer_override_len;
+ } mqvpn_bind_posix_opts_t;
+ 
+ /* Additive growth under struct_size, like every public struct. The embedded
+diff --git a/src/bind/posix.c b/src/bind/posix.c
+index 776ce12..0cbef67 100644
+--- a/src/bind/posix.c
++++ b/src/bind/posix.c
+@@ -20,6 +20,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/socket.h>
++#include <netinet/in.h>
+ 
+ #ifdef MQVPN_OFFLOAD_TEST_SEAM
+ /* Allocation seam for the unit tests (NO_MEMORY constructor paths). */
+@@ -55,6 +56,8 @@ typedef struct {
+ typedef struct {
+     bind_common_t c;
+     int gso_disabled; /* sticky classifying errno; per path (one destination) */
++    struct sockaddr_storage peer_override;
++    socklen_t peer_override_len;
+ } bind_path_ctx_t;
+ 
+ /* Open-addressed hash (linear probing, power-of-two capacity, backward-shift
+@@ -198,6 +201,26 @@ bind_opts_valid(int fd, const mqvpn_bind_posix_opts_t *opts, void **out_ctx)
+     return 1;
+ }
+ 
++/* Optional ABI-3 callback. Preserve ECN when changing the six DSCP bits. */
++static int
++bind_set_dscp(void *ctx, uint8_t dscp)
++{
++    bind_common_t *c = ctx; /* common is the first member of both contexts */
++    struct sockaddr_storage ss;
++    socklen_t len = sizeof(ss);
++    if (!c || dscp > 63 || getsockname(c->fd, (struct sockaddr *)&ss, &len) < 0)
++        return MQVPN_ERR_INVALID_ARG;
++    int level = ss.ss_family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP;
++    int option = ss.ss_family == AF_INET6 ? IPV6_TCLASS : IP_TOS;
++    int value = 0;
++    len = sizeof(value);
++    if (getsockopt(c->fd, level, option, &value, &len) < 0)
++        return MQVPN_ERR_INVALID_STATE;
++    value = (value & 3) | ((int)dscp << 2);
++    return setsockopt(c->fd, level, option, &value, sizeof(value)) == 0
++               ? MQVPN_OK : MQVPN_ERR_INVALID_STATE;
++}
++
+ /* ── TX ── */
+ 
+ /* Send up to BIND_POSIX_MAX_BATCH datagrams; contiguous-prefix contract.
+@@ -402,6 +425,10 @@ path_ops_send(void *vctx, const mqvpn_datagram_t *bufs, unsigned n,
+ {
+     bind_path_ctx_t *ctx = (bind_path_ctx_t *)vctx;
+     if (!ctx) return MQVPN_TX_FAILED;
++    if (ctx->peer_override_len) {
++        peer = (const struct sockaddr *)&ctx->peer_override;
++        peer_len = ctx->peer_override_len;
++    }
+     return bind_send(&ctx->c, &ctx->gso_disabled, NULL, bufs, n, peer, peer_len);
+ }
+ 
+@@ -424,6 +451,18 @@ int
+ mqvpn_bind_posix_path_new(int fd, const mqvpn_bind_posix_opts_t *opts, void **out_ctx)
+ {
+     if (!bind_opts_valid(fd, opts, out_ctx)) return MQVPN_ERR_INVALID_ARG;
++    int has_peer = opts->struct_size >=
++        offsetof(mqvpn_bind_posix_opts_t, peer_override_len) +
++            sizeof(opts->peer_override_len);
++    if (has_peer && opts->peer_override_len &&
++        (!opts->peer_override ||
++         opts->peer_override_len > sizeof(struct sockaddr_storage) ||
++         !((opts->peer_override->sa_family == AF_INET &&
++            opts->peer_override_len == sizeof(struct sockaddr_in)) ||
++           (opts->peer_override->sa_family == AF_INET6 &&
++            opts->peer_override_len == sizeof(struct sockaddr_in6))))) {
++        return MQVPN_ERR_INVALID_ARG;
++    }
+     bind_path_ctx_t *ctx = BIND_CALLOC(1, sizeof(*ctx));
+     if (!ctx) return MQVPN_ERR_NO_MEMORY;
+     if (bind_apply_dontfrag(fd, opts) < 0) {
+@@ -432,6 +471,10 @@ mqvpn_bind_posix_path_new(int fd, const mqvpn_bind_posix_opts_t *opts, void **ou
+         return MQVPN_ERR_INVALID_STATE;
+     }
+     bind_common_init(&ctx->c, fd, opts);
++    if (has_peer && opts->peer_override_len) {
++        memcpy(&ctx->peer_override, opts->peer_override, opts->peer_override_len);
++        ctx->peer_override_len = opts->peer_override_len;
++    }
+     *out_ctx = ctx;
+     return MQVPN_OK;
+ }
+@@ -444,6 +487,7 @@ mqvpn_bind_posix_path_ops(void)
+         .send = path_ops_send,
+         .get_stats = path_ops_get_stats,
+         .release = path_ops_release,
++        .set_dscp = bind_set_dscp,
+     };
+     return &ops;
+ }
+@@ -674,6 +718,7 @@ mqvpn_bind_posix_server_ops(void)
+         .release_scope = server_ops_release_scope,
+         .get_stats = server_ops_get_stats,
+         .release = server_ops_release,
++        .set_dscp = bind_set_dscp,
+     };
+     return &ops;
+ }
+diff --git a/src/config.c b/src/config.c
+index 124cdc7..08a5e43 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -636,6 +636,8 @@ static const cfg_key_desc_t cfg_keys[] = {
+     CFG_U64(SEC_ADVANCED, "RecvRateLimit", "recv_rate_limit", recv_rate_limit,
+             MQVPN_RECV_RATE_LIMIT_MAX),
+     CFG_BOOL(SEC_ADVANCED, "UdpGso", "udp_gso", udp_gso),
++    CFG_BOOL(SEC_ADVANCED, "DscpPriority", "dscp_priority", dscp_priority),
++    CFG_STR(SEC_ADVANCED, "PathEndpointsFile", "path_endpoints_file", path_endpoints_file),
+     CFG_BOOL(SEC_ADVANCED, "UdpGro", "udp_gro", udp_gro),
+     CFG_BOOL(SEC_ADVANCED, "TunOffload", "tun_offload", tun_offload),
+     CFG_BOOL(SEC_ADVANCED, "TunGro", "tun_gro", tun_gro),
+diff --git a/src/config.h b/src/config.h
+index cd0ef72..d77b2cc 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -107,7 +107,10 @@ typedef struct mqvpn_file_config_s {
+     /* [Advanced] UdpGso — Linux TX UDP GSO/batched send; 1 (default) =
+      * engage when the kernel supports it, 0 = per-packet send path. Applies
+      * to both client and server (unlike recv_rate_limit). */
++    int dscp_priority; /* opt-in: local queue and outer DSCP classification */
+     int udp_gso;
++    /* Optional root-owned per-interface remote endpoint manifest (Linux). */
++    char path_endpoints_file[256];
+ 
+     /* [Advanced] UdpGro — Linux RX UDP GRO (kernel-coalesced receive);
+      * 1 (default) = set SOL_UDP/UDP_GRO on every path/listen socket when the
+diff --git a/src/hybrid/tcp_egress.c b/src/hybrid/tcp_egress.c
+index 6a3595f..f43dac4 100644
+--- a/src/hybrid/tcp_egress.c
++++ b/src/hybrid/tcp_egress.c
+@@ -9,6 +9,7 @@
+  * destroy-ownership note above svr_tcp_egress_abort). */
+ 
+ #include "hybrid/tcp_egress.h"
++#include "packet_qos.h"
+ 
+ #include "compat/socket_compat.h"
+ 
+@@ -1015,7 +1016,7 @@ svr_tcp_egress_fail_connect(mqvpn_server_t *server, svr_tcp_egress_flow_t *ef, i
+ static int
+ svr_tcp_egress_start_connect(mqvpn_server_t *server, void *stream,
+                              xqc_h3_request_t *h3_request, const char *target_host,
+-                             uint16_t target_port, const char *username)
++                             uint16_t target_port, const char *username, int dscp)
+ {
+     /* libmqvpn.h's documented contract: NULL egress callbacks => connect-tcp
+      * gets 503. Checked FIRST, before the fd budget check and before the
+@@ -1100,6 +1101,14 @@ svr_tcp_egress_start_connect(mqvpn_server_t *server, void *stream,
+         dst_len = sizeof(*dst4);
+     }
+ 
++    if (dscp >= 0) {
++        int value = dscp << 2;
++        if (setsockopt(fd, is_v6 ? IPPROTO_IPV6 : IPPROTO_IP,
++                       is_v6 ? IPV6_TCLASS : IP_TOS, &value, sizeof(value)) != 0) {
++            close(fd);
++            return svr_tcp_egress_respond(h3_request, 500, 1);
++        }
++    }
+     svr_tcp_egress_flow_t *ef = calloc(1, sizeof(*ef));
+     if (!ef) {
+         close(fd);
+@@ -1190,8 +1199,23 @@ svr_tcp_egress_on_request(mqvpn_server_t *server, void *stream,
+         return svr_tcp_egress_respond(h3_request, 403, 1);
+     }
+ 
++    int dscp = -1;
++    svr_tcp_egress_srv_ctx_t ctx;
++    svr_get_tcp_egress_ctx(server, &ctx);
++    if (ctx.dscp_priority) {
++        xqc_h3_priority_t priority;
++        xqc_h3_priority_init(&priority);
++        if (hdrs->priority &&
++            xqc_parse_http_priority(&priority, hdrs->priority,
++                                     hdrs->priority_len) != XQC_OK)
++            return svr_tcp_egress_respond(h3_request, 400, 1);
++        dscp = mqvpn_urgency_dscp(priority.urgency);
++        priority.dscp = (uint8_t)dscp;
++        priority.dscp_valid = 1;
++        xqc_h3_request_set_priority(h3_request, &priority);
++    }
+     return svr_tcp_egress_start_connect(server, stream, h3_request, target_host,
+-                                        target_port, username);
++                                        target_port, username, dscp);
+ }
+ 
+ /* H3 body-read notify. h3_request is unused once we have `ef` (the flow
+diff --git a/src/hybrid/tcp_lane.c b/src/hybrid/tcp_lane.c
+index 12c71db..94e3834 100644
+--- a/src/hybrid/tcp_lane.c
++++ b/src/hybrid/tcp_lane.c
+@@ -274,6 +274,21 @@ find_flow(mqvpn_tcp_lane_t *lane, const mqvpn_flow_key_t *key, uint32_t *bucket_
+     return NULL;
+ }
+ 
++void
++mqvpn_tcp_lane_set_dscp(mqvpn_tcp_lane_t *lane, const mqvpn_flow_key_t *key,
++                         uint8_t dscp)
++{
++    mqvpn_tcp_flow_t *f = lane && key ? find_flow(lane, key, NULL) : NULL;
++    if (f && f->state == TCP_FLOW_PENDING_ACCEPT) f->dscp = dscp;
++}
++
++uint8_t
++mqvpn_tcp_lane_flow_dscp(void *flow_handle)
++{
++    mqvpn_tcp_flow_t *f = flow_handle;
++    return f ? f->dscp : 0;
++}
++
+ int
+ mqvpn_tcp_lane_lookup(mqvpn_tcp_lane_t *lane, const mqvpn_flow_key_t *key, int *out_raw,
+                       int *out_closing)
+diff --git a/src/hybrid/tcp_lane.h b/src/hybrid/tcp_lane.h
+index c67c29f..cbefc73 100644
+--- a/src/hybrid/tcp_lane.h
++++ b/src/hybrid/tcp_lane.h
+@@ -467,6 +467,10 @@ void cli_tcp_lane_h3_close(void *h3_request);
+  * *out_raw is always 0 when *out_closing is 1 (CLOSING is never sticky-
+  * RAW). Callers that don't care about tuple-reuse-after-close (everything
+  * except tun_decide_lane) may pass NULL. */
++void mqvpn_tcp_lane_set_dscp(mqvpn_tcp_lane_t *lane, const mqvpn_flow_key_t *key,
++                              uint8_t dscp);
++uint8_t mqvpn_tcp_lane_flow_dscp(void *flow_handle);
++
+ int mqvpn_tcp_lane_lookup(mqvpn_tcp_lane_t *lane, const mqvpn_flow_key_t *key,
+                           int *out_raw, int *out_closing);
+ 
+diff --git a/src/hybrid/tcp_lane_internal.h b/src/hybrid/tcp_lane_internal.h
+index 2c536ee..6979c25 100644
+--- a/src/hybrid/tcp_lane_internal.h
++++ b/src/hybrid/tcp_lane_internal.h
+@@ -150,6 +150,7 @@ typedef struct mqvpn_tcp_flow {
+      * so this field is simply unused (left at its calloc'd 0) for them.
+      * See mqvpn_tcp_lane_on_syn / mqvpn_tcp_lane_marker_isn. */
+     uint32_t syn_isn;
++    uint8_t dscp; /* creating SYN, latched before lwIP accept */
+ 
+     struct tcp_pcb *pcb;  /* set by the lwIP accept callback */
+     ip_addr_t target_ip;  /* original inner dst (== pcb->local_ip at accept —
+diff --git a/src/main.c b/src/main.c
+index 7052681..e8c9f02 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -609,6 +609,8 @@ main(int argc, char *argv[])
+             .recv_rate_limit = file_cfg.recv_rate_limit,
+             /* [Advanced] UdpGso; default 1. Applies to client and server. */
+             .udp_gso = file_cfg.udp_gso,
++            .dscp_priority = file_cfg.dscp_priority,
++            .path_endpoints_file = file_cfg.path_endpoints_file,
+             /* [Advanced] UdpGro; default 1. Applies to client and server. */
+             .udp_gro = file_cfg.udp_gro,
+             /* [Advanced] TunOffload / TunGro; default 1. Linux only. */
+@@ -679,6 +681,7 @@ main(int argc, char *argv[])
+             .hybrid = file_cfg.hybrid,
+             /* [Advanced] UdpGso; default 1. Applies to client and server. */
+             .udp_gso = file_cfg.udp_gso,
++            .dscp_priority = file_cfg.dscp_priority,
+             /* [Advanced] UdpGro; default 1. Applies to client and server. */
+             .udp_gro = file_cfg.udp_gro,
+             /* [Advanced] TunOffload / TunGro; default 1. Linux only. */
+diff --git a/src/mqvpn_client.c b/src/mqvpn_client.c
+index c35b827..1067c6f 100644
+--- a/src/mqvpn_client.c
++++ b/src/mqvpn_client.c
+@@ -9,6 +9,7 @@
+ 
+ #include "libmqvpn.h"
+ #include "mqvpn_internal.h"
++#include "packet_qos.h"
+ #include "mqvpn_scheduler.h"
+ #include "mqvpn_sched_names.h" /* mqvpn_reinj_to_name for the startup log */
+ 
+@@ -116,6 +117,8 @@ xqc_find_path_metrics(const xqc_conn_stats_t *stats, uint64_t path_id)
+ 
+ /* Per-connection state (Level 2 — destroyed on reconnect) */
+ struct cli_conn_s {
++    uint8_t packet_dscp;
++    uint8_t pending_dgram_dscp;
+     mqvpn_client_t *client;
+     xqc_h3_conn_t *h3_conn;
+     xqc_cid_t cid;
+@@ -992,6 +995,8 @@ client_copy_path_ops(mqvpn_path_ops_t *dst, const mqvpn_path_ops_t *src)
+         dst->get_stats = src->get_stats;
+     if (src->struct_size >= offsetof(mqvpn_path_ops_t, release) + sizeof(src->release))
+         dst->release = src->release;
++    if (src->struct_size >= offsetof(mqvpn_path_ops_t, set_dscp) + sizeof(src->set_dscp))
++        dst->set_dscp = src->set_dscp;
+ }
+ 
+ /* Public udp_tx_* view: retired totals + every live ctx's cumulative snapshot. */
+@@ -1207,6 +1212,14 @@ cb_write_socket(const unsigned char *buf, size_t size, const struct sockaddr *pe
+     return path_send_dead_retcode(c);
+ }
+ 
++static void
++cb_packet_qos(uint64_t path_id, uint8_t dscp, void *user)
++{
++    (void)path_id;
++    cli_conn_t *conn = user;
++    conn->packet_dscp = dscp;
++}
++
+ static ssize_t
+ cb_write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
+                    const struct sockaddr *peer, socklen_t peerlen, void *conn_user_data)
+@@ -1218,6 +1231,10 @@ cb_write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
+      * refused here (drop-window semantics: never fall through to a sibling). */
+     if (!p || !p->transport_attached) return path_send_dead_retcode(c);
+ 
++    if (c->config.dscp_priority &&
++        (!p->ops.set_dscp || p->ops.set_dscp(p->transport_ctx,
++                                            conn->packet_dscp) != MQVPN_OK))
++        return path_send_dead_retcode(c);
+     mqvpn_datagram_t d = {buf, size};
+     int k = path_transport_send(c, p, &d, 1, peer, peerlen);
+     if (k >= 1) return (ssize_t)size;
+@@ -1635,7 +1652,7 @@ cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_k
+      * and deliberately NO capsule-protocol / mqvpn-reorder headers — the TCP
+      * lane carries a raw byte relay, not capsules, and reorder is a
+      * DATAGRAM-lane concern. */
+-    xqc_http_header_t hdrs[6] = {
++    xqc_http_header_t hdrs[7] = {
+         {.name = {.iov_base = ":method", .iov_len = 7},
+          .value = {.iov_base = "CONNECT", .iov_len = 7},
+          .flags = 0},
+@@ -1653,9 +1670,24 @@ cli_tcp_lane_open_stream(void *client_ctx, void *flow_handle, const mqvpn_flow_k
+          .flags = 0},
+     };
+     int hdr_count = 5;
++    char priority_value[4] = {0};
++    if (c->config.dscp_priority) {
++        uint8_t dscp = mqvpn_tcp_lane_flow_dscp(flow_handle);
++        xqc_h3_priority_t priority;
++        xqc_h3_priority_init(&priority);
++        priority.urgency = mqvpn_dscp_urgency(dscp);
++        priority.dscp = dscp;
++        priority.dscp_valid = 1;
++        xqc_h3_request_set_priority(req, &priority);
++        /* RFC 9218 sections 4.1, 5, 11: standard CONNECT preference. */
++        snprintf(priority_value, sizeof(priority_value), "u=%u", priority.urgency);
++        hdrs[hdr_count++] = (xqc_http_header_t){
++            .name = {.iov_base = "priority", .iov_len = 8},
++            .value = {.iov_base = priority_value, .iov_len = 3}};
++    }
+     hdr_count =
+         cli_append_auth_header(c, hdrs, hdr_count, auth_value, sizeof(auth_value));
+-    xqc_http_headers_t headers = {.headers = hdrs, .count = hdr_count, .capacity = 6};
++    xqc_http_headers_t headers = {.headers = hdrs, .count = hdr_count, .capacity = 7};
+ 
+     mqvpn_tcp_lane_bind_h3_request(flow_handle, req, stream);
+ 
+@@ -3136,6 +3168,8 @@ init_xquic_engine(mqvpn_client_t *c)
+         .path_removed_notify = cb_path_removed,
+     };
+ 
++    if (cfg->dscp_priority) tcbs.packet_qos_notify = cb_packet_qos;
++
+     xqc_config_t xconfig;
+     if (xqc_engine_get_default_config(&xconfig, XQC_ENGINE_CLIENT) < 0) goto fail;
+     xconfig.cfg_log_level = (xqc_log_level_t)map_log_level_to_xquic(cfg->log_level);
+@@ -3944,6 +3978,8 @@ tun_decide_lane(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_t
+                         if (want_tcp) c->tcp_flows_rejected++;
+                         break;
+                     }
++                    mqvpn_tcp_lane_set_dscp(conn->tcp_lane, &flow_key,
++                                             mqvpn_packet_dscp(pkt, len));
+                     if (!want_tcp) break; /* sticky-RAW just recorded */
+                     /* want_tcp: fall through to feed lwIP */
+                 } else if (is_raw) {
+@@ -4027,6 +4063,9 @@ tun_xqc_send(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *buf, size_t n,
+ {
+     if (conn->test_send)
+         return conn->test_send(conn->test_send_ud, path_id, buf, n, dgram_id);
++    if (c->config.dscp_priority)
++        xqc_conn_set_dgram_qos(xqc_h3_conn_get_xqc_conn(conn->h3_conn),
++            mqvpn_dscp_urgency(conn->pending_dgram_dscp), conn->pending_dgram_dscp);
+     if (path_id != UINT64_MAX)
+         return xqc_h3_ext_datagram_send_on_path(
+             conn->h3_conn, (void *)buf, n, dgram_id,
+@@ -4142,6 +4181,7 @@ tun_send_datagram(mqvpn_client_t *c, cli_conn_t *conn, const uint8_t *pkt, size_
+     uint64_t dgram_id;
+     uint32_t fh =
+         flow_hash_pkt(pkt, (int)len, c->config.scheduler == MQVPN_SCHED_WLB_UDP_PIN);
++    conn->pending_dgram_dscp = mqvpn_packet_dscp(pkt, len);
+     xret = tun_xqc_send(c, conn, frame_buf, frame_written, &dgram_id, fh, UINT64_MAX);
+     if (frame_buf != stack_buf) free(frame_buf);
+ 
+diff --git a/src/mqvpn_config.c b/src/mqvpn_config.c
+index 6a04c34..a494a33 100644
+--- a/src/mqvpn_config.c
++++ b/src/mqvpn_config.c
+@@ -781,10 +781,19 @@ int
+ mqvpn_config_set_udp_gso(mqvpn_config_t *cfg, int enabled)
+ {
+     if (!cfg) return MQVPN_ERR_INVALID_ARG;
++    if (enabled && cfg->dscp_priority) return MQVPN_ERR_INVALID_ARG;
+     cfg->udp_gso = enabled ? 1 : 0;
+     return MQVPN_OK;
+ }
+ 
++int
++mqvpn_config_set_dscp_priority(mqvpn_config_t *cfg, int enabled)
++{
++    if (!cfg || (enabled && cfg->udp_gso)) return MQVPN_ERR_INVALID_ARG;
++    cfg->dscp_priority = enabled ? 1 : 0;
++    return MQVPN_OK;
++}
++
+ void
+ mqvpn_config_apply_hybrid(mqvpn_config_t *cfg, const mqvpn_hybrid_config_t *src)
+ {
+diff --git a/src/mqvpn_internal.h b/src/mqvpn_internal.h
+index 72fc8d0..6f60ffb 100644
+--- a/src/mqvpn_internal.h
++++ b/src/mqvpn_internal.h
+@@ -187,6 +187,7 @@ struct mqvpn_config_s {
+ 
+     uint64_t recv_rate_limit; /* 0 = off; client-only, see libmqvpn.h */
+ 
++    int dscp_priority; /* opt-in: local queue and outer DSCP classification */
+     int udp_gso; /* TX GSO/batch enable; default 1 */
+ };
+ 
+diff --git a/src/mqvpn_server.c b/src/mqvpn_server.c
+index 2fbfe12..7a33812 100644
+--- a/src/mqvpn_server.c
++++ b/src/mqvpn_server.c
+@@ -9,6 +9,7 @@
+ 
+ #include "libmqvpn.h"
+ #include "mqvpn_internal.h"
++#include "packet_qos.h"
+ #include "mqvpn_scheduler.h"
+ #include "mqvpn_sched_names.h"
+ #include "mqvpn_server_internal.h"
+@@ -68,6 +69,7 @@ typedef struct svr_stream_s svr_stream_t;
+ /* ─── Internal types ─── */
+ 
+ struct svr_conn_s {
++    uint8_t packet_dscp;
+     mqvpn_server_t *server;
+     xqc_h3_conn_t *h3_conn;
+     xqc_cid_t cid;
+@@ -530,12 +532,25 @@ svr_do_send(mqvpn_server_t *s, mqvpn_server_tx_scope_t scope, const unsigned cha
+ 
+ /* ─── xquic transport callbacks ─── */
+ 
++static void
++cb_packet_qos(uint64_t path_id, uint8_t dscp, void *user)
++{
++    (void)path_id;
++    svr_conn_t *conn = user;
++    conn->packet_dscp = dscp;
++}
++
+ static ssize_t
+ cb_write_socket(const unsigned char *buf, size_t size, const struct sockaddr *peer,
+                 socklen_t peerlen, void *conn_user_data)
+ {
+     svr_conn_t *conn = (svr_conn_t *)conn_user_data;
+-    return svr_do_send(conn->server, conn->tx_scope, buf, size, peer, peerlen);
++    mqvpn_server_t *s = conn->server;
++    if (s->config.dscp_priority &&
++        (!s->tops.set_dscp || s->tops.set_dscp(s->transport_ctx,
++                                              conn->packet_dscp) != MQVPN_OK))
++        return XQC_SOCKET_ERROR;
++    return svr_do_send(s, conn->tx_scope, buf, size, peer, peerlen);
+ }
+ 
+ static ssize_t
+@@ -1323,6 +1338,11 @@ svr_parse_request_headers(mqvpn_server_t *s, xqc_http_headers_t *headers,
+             out->sched = (const char *)h->value.iov_base;
+             out->sched_len = h->value.iov_len;
+         }
++        if (h->name.iov_len == 8 &&
++            memcmp(h->name.iov_base, "priority", 8) == 0) {
++            out->priority = h->value.iov_base;
++            out->priority_len = h->value.iov_len;
++        }
+         /* §19.3: client advertised mqvpn-reorder → it supports the shim. */
+         if (mqvpn_reorder_header_match(h->name.iov_base, h->name.iov_len,
+                                        h->value.iov_base, h->value.iov_len)) {
+@@ -1578,6 +1598,7 @@ svr_get_tcp_egress_ctx(mqvpn_server_t *s, svr_tcp_egress_srv_ctx_t *out)
+     out->tcp_max_flows = s->config.hybrid.tcp_max_flows;
+     out->tcp_connect_timeout_sec = s->config.hybrid.tcp_connect_timeout_sec;
+     out->tcp_idle_timeout_sec = s->config.hybrid.tcp_idle_timeout_sec;
++    out->dscp_priority = s->config.dscp_priority;
+     out->global_fd_budget = s->egress_fd_budget; /* frozen at server_new */
+ }
+ 
+@@ -1669,6 +1690,7 @@ svr_copy_transport_ops(mqvpn_server_transport_ops_t *dst,
+     if (SVR_OPS_HAS(release_scope)) dst->release_scope = src->release_scope;
+     if (SVR_OPS_HAS(get_stats)) dst->get_stats = src->get_stats;
+     if (SVR_OPS_HAS(release)) dst->release = src->release;
++    if (SVR_OPS_HAS(set_dscp)) dst->set_dscp = src->set_dscp;
+ #undef SVR_OPS_HAS
+ }
+ 
+@@ -2242,6 +2264,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
+      * requires XQC_CONN_FLAG_SERVER_ACCEPT for batch sends on server conns,
+      * so pre-accept traffic (cb_write_before_accept) keeps using
+      * conn_send_packet_before_accept with scope 0. */
++    if (cfg->dscp_priority) tcbs.packet_qos_notify = cb_packet_qos;
+     if (mqvpn_tx_batch_register(cfg->udp_gso, cb_write_mmsg_ex, &tcbs, &xconfig))
+         s->tx_batch = 1;
+ #endif
+@@ -2725,6 +2748,11 @@ mqvpn_server_on_tun_packet(mqvpn_server_t *s, const uint8_t *pkt, size_t len)
+     uint32_t fh =
+         flow_hash_pkt(pkt, (int)len, target->eff_sched == MQVPN_SCHED_WLB_UDP_PIN);
+     xqc_conn_set_dgram_flow_hash(xqc_h3_conn_get_xqc_conn(target->h3_conn), fh);
++    if (s->config.dscp_priority) {
++        uint8_t dscp = mqvpn_packet_dscp(pkt, len);
++        xqc_conn_set_dgram_qos(xqc_h3_conn_get_xqc_conn(target->h3_conn),
++                                mqvpn_dscp_urgency(dscp), dscp);
++    }
+     xret = xqc_h3_ext_datagram_send(target->h3_conn, frame_buf, frame_written, &dgram_id,
+                                     mqvpn_dgram_qos_level(target->eff_sched));
+     if (frame_buf != stack_buf) free(frame_buf);
+diff --git a/src/mqvpn_server_internal.h b/src/mqvpn_server_internal.h
+index 8e8ab66..63a15d5 100644
+--- a/src/mqvpn_server_internal.h
++++ b/src/mqvpn_server_internal.h
+@@ -44,6 +44,8 @@ typedef struct {
+     int has_sched_hdr; /* request carried mqvpn-scheduler */
+     const char *sched; /* raw value, not NUL-terminated */
+     size_t sched_len;
++    const uint8_t *priority; /* RFC 9218 field value */
++    size_t priority_len;
+     int has_reorder_hdr; /* request advertised mqvpn-reorder (§19.3). Applied to
+                           * conn->peer_reorder_supported ONLY when this request
+                           * establishes the CONNECT-IP tunnel — a rejected
+@@ -137,6 +139,7 @@ typedef struct {
+     uint32_t tcp_idle_timeout_sec;    /* ACTIVE-flow idle eviction, shared with the
+                                        * client's tcp_lane (config.hybrid); 0 = disabled,
+                                        * see the field comment in classifier.h */
++    int dscp_priority;
+     int global_fd_budget;             /* mqvpn_server_egress_fd_budget(s) */
+ } svr_tcp_egress_srv_ctx_t;
+ 
+diff --git a/src/platform/linux/netlink_mon.c b/src/platform/linux/netlink_mon.c
+index 9a65b1b..b185fa5 100644
+--- a/src/platform/linux/netlink_mon.c
++++ b/src/platform/linux/netlink_mon.c
+@@ -19,6 +19,7 @@
+ #include "netmon_common.h"
+ #include "log.h"
+ #include "mqvpn_bind_posix.h"
++#include "path_endpoints.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -54,6 +55,15 @@ netmon_platform_transport_create(platform_ctx_t *p, int fd, const char *ifname)
+     bopts.udp_gro = p->udp_gro;
+     bopts.socket_buf_bytes = 0;
+     snprintf(bopts.tag, sizeof(bopts.tag), "%s", ifname);
++    struct sockaddr_storage selected_peer;
++    socklen_t selected_peer_len;
++    if (platform_path_endpoint(p->path_endpoints_file, ifname,
++                               &selected_peer, &selected_peer_len) < 0) {
++        LOG_WRN("path endpoint admission failed on re-add '%s'", ifname);
++        return NULL;
++    }
++    bopts.peer_override = (const struct sockaddr *)&selected_peer;
++    bopts.peer_override_len = selected_peer_len;
+     void *ctx = NULL;
+     if (mqvpn_bind_posix_path_new(fd, &bopts, &ctx) != MQVPN_OK) {
+         LOG_WRN("%s: transport setup for re-add %s failed", netmon_log_tag, ifname);
+@@ -231,7 +241,7 @@ handle_rtm_newlink(platform_ctx_t *p, struct nlmsghdr *nh)
+     }
+ 
+     if (!(ifi->ifi_flags & IFF_RUNNING)) return;
+-    if (netmon_iface_has_usable_ip(ifname, p->server_addr.ss_family) != 1) return;
++    if (netmon_path_has_usable_ip(p, ifname) != 1) return;
+ 
+     /* First: try to re-add paths removed by RTM_DELLINK (dead fd).
+      * Otherwise: reactivate degraded/closed paths (fd still valid). */
+diff --git a/src/platform/linux/platform_linux.c b/src/platform/linux/platform_linux.c
+index ae9bec1..de33184 100644
+--- a/src/platform/linux/platform_linux.c
++++ b/src/platform/linux/platform_linux.c
+@@ -21,6 +21,7 @@
+ #include "platform/path_line.h"
+ #include "mqvpn_internal.h" /* mqvpn_config_apply_reorder (INI reorder bridge) */
+ #include "netlink_mon.h"
++#include "path_endpoints.h"
+ #include "tun_offload.h"
+ 
+ #include <stdio.h>
+@@ -502,6 +503,8 @@ linux_platform_run_client(const mqvpn_client_cfg_t *cfg)
+     ctx.pmtud = cfg->pmtud;
+     ctx.udp_gro = cfg->udp_gro;
+     ctx.udp_gso = cfg->udp_gso;
++    snprintf(ctx.path_endpoints_file, sizeof(ctx.path_endpoints_file), "%s",
++             cfg->path_endpoints_file ? cfg->path_endpoints_file : "");
+     ctx.tun_offload = cfg->tun_offload;
+     ctx.tun_gro = cfg->tun_gro;
+ 
+@@ -537,6 +540,11 @@ linux_platform_run_client(const mqvpn_client_cfg_t *cfg)
+     /* Linux-only knob, deliberately outside the shared bridge (vpn_client.h).
+      * Unconditional: 0 is a meaningful explicit-disable, not "unset". */
+     mqvpn_config_set_udp_gso(lib_cfg, cfg->udp_gso);
++    if (mqvpn_config_set_dscp_priority(lib_cfg, cfg->dscp_priority) != MQVPN_OK) {
++        LOG_ERR("DscpPriority requires UdpGso=false");
++        mqvpn_config_free(lib_cfg);
++        return -1;
++    }
+ 
+     /* Create callbacks */
+     mqvpn_client_callbacks_t cbs = MQVPN_CLIENT_CALLBACKS_INIT;
+@@ -594,6 +602,15 @@ linux_platform_run_client(const mqvpn_client_cfg_t *cfg)
+         bopts.udp_gro = ctx.udp_gro;
+         bopts.socket_buf_bytes = 0;
+         snprintf(bopts.tag, sizeof(bopts.tag), "%s", s->iface[0] ? s->iface : "path");
++        struct sockaddr_storage selected_peer;
++        socklen_t selected_peer_len;
++        if (platform_path_endpoint(ctx.path_endpoints_file, s->iface,
++                                   &selected_peer, &selected_peer_len) < 0) {
++            LOG_ERR("path[%d] endpoint admission failed", i);
++            goto cleanup;
++        }
++        bopts.peer_override = (const struct sockaddr *)&selected_peer;
++        bopts.peer_override_len = selected_peer_len;
+         void *tctx = NULL;
+         if (mqvpn_bind_posix_path_new(s->fd, &bopts, &tctx) != MQVPN_OK) {
+             LOG_ERR("path[%d] transport setup failed", i);
+@@ -1196,6 +1213,11 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
+     mqvpn_config_apply_hybrid(lib_cfg, &cfg->hybrid); /* INI [Hybrid] bridge */
+     /* Unconditional: 0 is a meaningful explicit-disable, not "unset". */
+     mqvpn_config_set_udp_gso(lib_cfg, cfg->udp_gso);
++    if (mqvpn_config_set_dscp_priority(lib_cfg, cfg->dscp_priority) != MQVPN_OK) {
++        LOG_ERR("DscpPriority requires UdpGso=false");
++        mqvpn_config_free(lib_cfg);
++        return -1;
++    }
+ 
+     mqvpn_config_set_log_level(lib_cfg, (mqvpn_log_level_t)cfg->log_level);
+ 
+diff --git a/src/platform/posix/netmon_common.c b/src/platform/posix/netmon_common.c
+index d01a3c3..45908c2 100644
+--- a/src/platform/posix/netmon_common.c
++++ b/src/platform/posix/netmon_common.c
+@@ -35,6 +35,9 @@
+ #include <net/if.h>
+ #include <ifaddrs.h>
+ #include <netinet/in.h>
++#ifdef __linux__
++#  include "platform/linux/path_endpoints.h"
++#endif
+ 
+ /* Log wording per reason. Frozen: e2e scripts grep these exact strings
+  * ("interface <if> <reason>, closing path"). */
+@@ -190,8 +193,8 @@ netmon_iface_is_up_and_running(const char *ifname)
+  * -1 = getifaddrs() failed (unknown). Callers must fail safe: the
+  * address-removed drop requires a definite 0, the re-add gates a definite
+  * 1, so a transient getifaddrs failure never drops or re-adds a path. */
+-int
+-netmon_iface_has_usable_ip(const char *ifname, sa_family_t af)
++static int
++netmon_iface_has_usable_ip_ex(const char *ifname, sa_family_t af, int allow_link_local)
+ {
+     struct ifaddrs *ifa_list = NULL, *ifa;
+     int found = 0;
+@@ -203,7 +206,7 @@ netmon_iface_has_usable_ip(const char *ifname, sa_family_t af)
+         if (af == AF_INET6) {
+             const struct sockaddr_in6 *s6 =
+                 (const struct sockaddr_in6 *)(const void *)ifa->ifa_addr;
+-            if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) continue;
++            if (!allow_link_local && IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) continue;
+         }
+         if (af == AF_INET) {
+             const struct sockaddr_in *s4 =
+@@ -211,7 +214,8 @@ netmon_iface_has_usable_ip(const char *ifname, sa_family_t af)
+             /* 169.254/16 (IPv4LL): same unusable-source class as v6
+              * link-local — present exactly when DHCP has NOT restored a
+              * real address yet. */
+-            if ((ntohl(s4->sin_addr.s_addr) & 0xFFFF0000UL) == 0xA9FE0000UL) continue;
++            if (!allow_link_local &&
++                (ntohl(s4->sin_addr.s_addr) & 0xFFFF0000UL) == 0xA9FE0000UL) continue;
+         }
+         found = 1;
+         break;
+@@ -220,10 +224,59 @@ netmon_iface_has_usable_ip(const char *ifname, sa_family_t af)
+     return found;
+ }
+ 
++/* Resolve the same admitted endpoint for output, address and FIB gates.
++ * The legacy Internet-server case still excludes link-local addresses. */
++static int
++netmon_selected_peer(platform_ctx_t *p, const char *ifname,
++                       struct sockaddr_storage *peer)
++{
++    *peer = p->server_addr;
++#ifdef __linux__
++    struct sockaddr_storage selected;
++    socklen_t len;
++    if (platform_path_endpoint(p->path_endpoints_file, ifname, &selected, &len) < 0)
++        return -1;
++    if (len) {
++        if (selected.ss_family != p->server_addr.ss_family) return -1;
++        *peer = selected;
++    }
++#else
++    (void)ifname;
++#endif
++    return 0;
++}
++
++int
++netmon_iface_has_usable_ip(const char *ifname, sa_family_t af)
++{
++    return netmon_iface_has_usable_ip_ex(ifname, af, 0);
++}
++
++int
++netmon_path_has_usable_ip(platform_ctx_t *p, const char *ifname)
++{
++    struct sockaddr_storage peer;
++    if (netmon_selected_peer(p, ifname, &peer) < 0) return 0;
++    int local = 0;
++    if (peer.ss_family == AF_INET) {
++        const struct sockaddr_in *v4 = (const struct sockaddr_in *)&peer;
++        local = (ntohl(v4->sin_addr.s_addr) & 0xffff0000UL) == 0xa9fe0000UL;
++    }
++    return netmon_iface_has_usable_ip_ex(ifname, peer.ss_family, local);
++}
++
++static int
++netmon_path_has_route(platform_ctx_t *p, const char *ifname)
++{
++    struct sockaddr_storage peer;
++    if (netmon_selected_peer(p, ifname, &peer) < 0) return 0;
++    return iface_has_route_to_server(ifname, &peer);
++}
++
+ void
+ netmon_try_reactivate_by_ifname(platform_ctx_t *p, const char *ifname)
+ {
+-    if (iface_has_route_to_server(ifname, &p->server_addr) == 0) return;
++    if (netmon_path_has_route(p, ifname) == 0) return;
+ 
+     /* PR5: query lib state instead of platform-tracked path_recoverable[].
+      * The lib accepts a reactivate for DEGRADED, CREATE_WAIT and
+@@ -460,7 +513,7 @@ netmon_try_readd_removed_path(platform_ctx_t *p, const char *ifname)
+      * handler, which must not be allowed to bypass the gate on an
+      * admin-down or carrier-less iface. */
+     if (!netmon_iface_is_up_and_running(ifname)) return 0;
+-    if (netmon_iface_has_usable_ip(ifname, p->server_addr.ss_family) != 1) return 0;
++    if (netmon_path_has_usable_ip(p, ifname) != 1) return 0;
+ 
+     mqvpn_path_info_t pinfo[MQVPN_MAX_PATHS];
+     int n = 0;
+@@ -479,7 +532,7 @@ netmon_try_readd_removed_path(platform_ctx_t *p, const char *ifname)
+          * blackhole (sendto succeeds, nothing on the wire). The 3s
+          * recovery timer retries once a route exists.
+          * -1 (probe unavailable) intentionally passes — fail open. */
+-        if (iface_has_route_to_server(ifname, &p->server_addr) == 0) return 0;
++        if (netmon_path_has_route(p, ifname) == 0) return 0;
+ 
+         /* Platform hook: Darwin restores the scoped server pin (#F1)
+          * before the add-path below fires the first PATH_CHALLENGE. */
+@@ -546,7 +599,7 @@ netmon_on_addr_removed(platform_ctx_t *p, const char *ifname, sa_family_t af)
+     if (!tracked) return;
+ 
+     if (!netmon_iface_is_up_and_running(ifname)) return; /* link event owns the drop */
+-    if (netmon_iface_has_usable_ip(ifname, af) != 0) return;
++    if (af != p->server_addr.ss_family || netmon_path_has_usable_ip(p, ifname) != 0) return;
+     netmon_drop_paths_by_ifname(p, ifname, MQVPN_PLATFORM_REASON_ADDR_REMOVED);
+ }
+ 
+@@ -619,7 +672,7 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
+                     const char *rifname = s->iface;
+                     /* route gate runs inside netmon_try_reactivate_by_ifname */
+                     if (netmon_iface_is_up_and_running(rifname) &&
+-                        netmon_iface_has_usable_ip(rifname, p->server_addr.ss_family) ==
++                        netmon_path_has_usable_ip(p, rifname) ==
+                             1)
+                         netmon_try_reactivate_by_ifname(p, rifname);
+                     break;
+@@ -637,8 +690,8 @@ recover_dropped_paths_cb(evutil_socket_t fd, short what, void *arg)
+ 
+         const char *ifname = s->iface;
+         if (!netmon_iface_is_up_and_running(ifname)) continue;
+-        if (netmon_iface_has_usable_ip(ifname, p->server_addr.ss_family) != 1) continue;
+-        if (iface_has_route_to_server(ifname, &p->server_addr) == 0) {
++        if (netmon_path_has_usable_ip(p, ifname) != 1) continue;
++        if (netmon_path_has_route(p, ifname) == 0) {
+             /* First block + every 10th (≈30s at the 3s poll). The message
+              * wording is grepped by scripts/ci_e2e/run_route_gate_test.sh and
+              * run_readd_recycled_slot_test.sh. Each needs the first block's
+diff --git a/src/platform/posix/netmon_common.h b/src/platform/posix/netmon_common.h
+index 4e4d824..58ed232 100644
+--- a/src/platform/posix/netmon_common.h
++++ b/src/platform/posix/netmon_common.h
+@@ -92,6 +92,8 @@ int netmon_iface_is_up_and_running(const char *ifname);
+ /* Usable-source-address probe. 1 = present, 0 = definitely none,
+  * -1 = getifaddrs failed (callers fail safe — see netmon_common.c). */
+ int netmon_iface_has_usable_ip(const char *ifname, sa_family_t af);
++/* Admitted per-interface destination, including same-L2 IPv4LL peers. */
++int netmon_path_has_usable_ip(platform_ctx_t *p, const char *ifname);
+ 
+ /* Reactivate DEGRADED/CLOSED slots on `ifname` that still own a socket. */
+ void netmon_try_reactivate_by_ifname(platform_ctx_t *p, const char *ifname);
+diff --git a/src/platform/posix/platform_internal.h b/src/platform/posix/platform_internal.h
+index 534b1c1..755599e 100644
+--- a/src/platform/posix/platform_internal.h
++++ b/src/platform/posix/platform_internal.h
+@@ -92,6 +92,7 @@ struct platform_ctx {
+      * GRO is a Linux sockopt and Darwin would carry a dead field. */
+     int udp_gro;
+     int udp_gso;     /* [Advanced] UdpGso policy, reproduced on re-add */
++    char path_endpoints_file[256];
+     int tun_offload; /* [Advanced] TunOffload, applied on every TUN create */
+     int tun_gro;     /* [Advanced] TunGro, likewise */
+ #endif
+diff --git a/src/vpn_client.h b/src/vpn_client.h
+index 57228be..b782e6c 100644
+--- a/src/vpn_client.h
++++ b/src/vpn_client.h
+@@ -48,7 +48,9 @@ typedef struct mqvpn_client_cfg_s {
+         reorder;                  /* INI [Reorder]/[ReorderRule] (mode OFF by default) */
+     mqvpn_hybrid_config_t hybrid; /* INI [Hybrid] (disabled by default) */
+     uint64_t recv_rate_limit;     /* [Advanced] RecvRateLimit, bytes/sec; 0 = off */
++    int dscp_priority; /* opt-in: local queue and outer DSCP classification */
+     int udp_gso;                  /* [Advanced] UdpGso; default 1 */
++    const char *path_endpoints_file; /* Linux platform-only; default NULL */
+     int udp_gro;                  /* [Advanced] UdpGro; default 1 */
+     int tun_offload;              /* [Advanced] TunOffload; default 1 */
+     int tun_gro;                  /* [Advanced] TunGro; default 1 */
+diff --git a/src/vpn_server.h b/src/vpn_server.h
+index 9cb1764..5d72187 100644
+--- a/src/vpn_server.h
++++ b/src/vpn_server.h
+@@ -45,6 +45,7 @@ typedef struct mqvpn_server_cfg_s {
+     mqvpn_reorder_config_t
+         reorder;                  /* INI [Reorder]/[ReorderRule] (mode OFF by default) */
+     mqvpn_hybrid_config_t hybrid; /* INI [Hybrid] (disabled by default) */
++    int dscp_priority; /* opt-in: local queue and outer DSCP classification */
+     int udp_gso;                  /* [Advanced] UdpGso; default 1 */
+     int udp_gro;                  /* [Advanced] UdpGro; default 1 */
+     int tun_offload;              /* [Advanced] TunOffload; default 1 */
+diff --git a/tests/test_api.c b/tests/test_api.c
+index e5be5af..607ea12 100644
+--- a/tests/test_api.c
++++ b/tests/test_api.c
+@@ -88,6 +88,19 @@ TEST(config_new_free)
+     mqvpn_config_free(cfg);
+ }
+ 
++TEST(config_dscp_priority_requires_unbatched_send)
++{
++    mqvpn_config_t *cfg = mqvpn_config_new();
++    ASSERT_EQ(mqvpn_config_set_dscp_priority(NULL, 1), MQVPN_ERR_INVALID_ARG);
++    ASSERT_EQ(mqvpn_config_set_dscp_priority(cfg, 1), MQVPN_ERR_INVALID_ARG);
++    ASSERT_EQ(mqvpn_config_set_udp_gso(cfg, 0), MQVPN_OK);
++    ASSERT_EQ(mqvpn_config_set_dscp_priority(cfg, 1), MQVPN_OK);
++    ASSERT_EQ(mqvpn_config_set_udp_gso(cfg, 1), MQVPN_ERR_INVALID_ARG);
++    ASSERT_EQ(mqvpn_config_set_dscp_priority(cfg, 0), MQVPN_OK);
++    ASSERT_EQ(mqvpn_config_set_udp_gso(cfg, 1), MQVPN_OK);
++    mqvpn_config_free(cfg);
++}
++
+ TEST(config_free_null)
+ {
+     /* Must not crash */
+@@ -4215,6 +4228,7 @@ main(void)
+ 
+     /* Config tests */
+     run_config_new_free();
++    run_config_dscp_priority_requires_unbatched_send();
+     run_config_free_null();
+     run_config_set_server();
+     run_config_set_auth_key();
+diff --git a/tests/test_bind_posix_socket.c b/tests/test_bind_posix_socket.c
+index 53098d8..b763627 100644
+--- a/tests/test_bind_posix_socket.c
++++ b/tests/test_bind_posix_socket.c
+@@ -523,10 +523,108 @@ test_server_ctx_send_scope_and_drain(void)
+     close(cli);
+ }
+ 
++static void
++test_peer_override_is_copied_and_selects_real_destination(void)
++{
++    struct sockaddr_in selected, supplied;
++    int first = udp_socket(&selected);
++    int second = udp_socket(&supplied);
++    int tx = udp_socket(NULL);
++    mqvpn_bind_posix_opts_t options = opts_default();
++    options.peer_override = (const struct sockaddr *)&selected;
++    options.peer_override_len = sizeof(selected);
++    void *ctx = NULL;
++    CHECK(mqvpn_bind_posix_path_new(tx, &options, &ctx) == MQVPN_OK);
++    selected = supplied; /* constructor must not retain the caller's pointer */
++    const uint8_t byte = 0x71;
++    mqvpn_datagram_t packet = {&byte, 1};
++    const mqvpn_path_ops_t *ops = mqvpn_bind_posix_path_ops();
++    CHECK(ops->send(ctx, &packet, 1, (const struct sockaddr *)&supplied,
++                    sizeof(supplied)) == 1);
++    wait_readable(first);
++    uint8_t got = 0;
++    CHECK(recv(first, &got, 1, 0) == 1 && got == byte);
++    CHECK(recv(second, &got, 1, MSG_DONTWAIT) < 0 &&
++          (errno == EAGAIN || errno == EWOULDBLOCK));
++    ops->release(ctx);
++    CHECK(fd_is_open(tx));
++    close(tx); close(first); close(second);
++}
++
++static void
++test_peer_override_invalid_and_old_prefix(void)
++{
++    struct sockaddr_in destination;
++    int rx = udp_socket(&destination);
++    int tx = udp_socket(NULL);
++    mqvpn_bind_posix_opts_t options = opts_default();
++    options.peer_override_len = sizeof(destination);
++    void *ctx = &options;
++    CHECK(mqvpn_bind_posix_path_new(tx, &options, &ctx) == MQVPN_ERR_INVALID_ARG);
++    CHECK(ctx == &options && fd_is_open(tx));
++    options.peer_override = (const struct sockaddr *)&destination;
++    options.peer_override_len = sizeof(struct sockaddr_storage) + 1;
++    CHECK(mqvpn_bind_posix_path_new(tx, &options, &ctx) == MQVPN_ERR_INVALID_ARG);
++    /* The appended fields are not readable through a pre-extension prefix. */
++    options.struct_size = offsetof(mqvpn_bind_posix_opts_t, peer_override);
++    CHECK(mqvpn_bind_posix_path_new(tx, &options, &ctx) == MQVPN_OK);
++    const uint8_t byte = 0x35;
++    mqvpn_datagram_t packet = {&byte, 1};
++    const mqvpn_path_ops_t *ops = mqvpn_bind_posix_path_ops();
++    CHECK(ops->send(ctx, &packet, 1, (const struct sockaddr *)&destination,
++                    sizeof(destination)) == 1);
++    wait_readable(rx);
++    uint8_t got = 0;
++    CHECK(recv(rx, &got, 1, 0) == 1 && got == byte);
++    ops->release(ctx);
++    close(tx); close(rx);
++}
++
++static void
++test_real_dscp_and_ecn_preserved(void)
++{
++    struct sockaddr_in destination;
++    int rx = udp_socket(&destination), tx = udp_socket(NULL);
++    int enabled = 1, value = 1; /* ECN ECT(1), independent of DSCP */
++    CHECK(setsockopt(rx, IPPROTO_IP, IP_RECVTOS, &enabled, sizeof(enabled)) == 0);
++    CHECK(setsockopt(tx, IPPROTO_IP, IP_TOS, &value, sizeof(value)) == 0);
++    mqvpn_bind_posix_opts_t options = opts_default();
++    void *ctx = NULL;
++    CHECK(mqvpn_bind_posix_path_new(tx, &options, &ctx) == MQVPN_OK);
++    const mqvpn_path_ops_t *ops = mqvpn_bind_posix_path_ops();
++    const uint8_t codes[] = {46, 16, 18, 34, 0, 10, 1};
++    for (size_t i = 0; i < sizeof(codes); i++) {
++        CHECK(ops->set_dscp(ctx, codes[i]) == MQVPN_OK);
++        mqvpn_datagram_t packet = {&codes[i], 1};
++        CHECK(ops->send(ctx, &packet, 1, (struct sockaddr *)&destination,
++                       sizeof(destination)) == 1);
++        wait_readable(rx);
++        uint8_t byte;
++        char ancillary[CMSG_SPACE(sizeof(int))];
++        struct iovec iov = {&byte, 1};
++        struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1,
++            .msg_control = ancillary, .msg_controllen = sizeof(ancillary)};
++        CHECK(recvmsg(rx, &message, 0) == 1 && byte == codes[i]);
++        int found = 0;
++        for (struct cmsghdr *c = CMSG_FIRSTHDR(&message); c;
++             c = CMSG_NXTHDR(&message, c)) {
++            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS) {
++                CHECK(*(uint8_t *)CMSG_DATA(c) == ((codes[i] << 2) | 1));
++                found = 1;
++            }
++        }
++        CHECK(found);
++    }
++    CHECK(ops->set_dscp(ctx, 64) == MQVPN_ERR_INVALID_ARG);
++    ops->release(ctx);
++    close(tx); close(rx);
++}
++
+ int
+ main(void)
+ {
+     test_ctor_rejects_bad_args_and_leaves_fd_open();
++    test_real_dscp_and_ecn_preserved();
+     test_socket_buffers_untouched_and_explicit();
+     test_dont_fragment_only_when_asked();
+     test_dont_fragment_failure_refuses_the_socket();
+@@ -539,6 +637,8 @@ main(void)
+     test_negative_handle_drains_without_delivering();
+     test_free_and_release_leave_the_fd_open();
+     test_server_ctx_send_scope_and_drain();
++    test_peer_override_is_copied_and_selects_real_destination();
++    test_peer_override_invalid_and_old_prefix();
+     printf("test_bind_posix_socket: all passed\n");
+     return 0;
+ }
+diff --git a/tests/test_config.c b/tests/test_config.c
+index 5e79bde..2b092e9 100644
+--- a/tests/test_config.c
++++ b/tests/test_config.c
+@@ -2521,6 +2521,8 @@ test_ini_json_scalar_parity(void)
+                       "[Advanced]\n"
+                       "RecvRateLimit = 77\n"
+                       "UdpGso = false\n"
++                      "DscpPriority = true\n"
++                      "PathEndpointsFile = /run/mqvpn-paths.json\n"
+                       "UdpGro = false\n"
+                       "TunOffload = false\n"
+                       "TunGro = false\n";
+@@ -2585,6 +2587,8 @@ test_ini_json_scalar_parity(void)
+                        "\"advanced\":{"
+                        "\"recv_rate_limit\":77,"
+                        "\"udp_gso\":false,"
++                       "\"dscp_priority\":true,"
++                       "\"path_endpoints_file\":\"/run/mqvpn-paths.json\","
+                        "\"udp_gro\":false,"
+                        "\"tun_offload\":false,"
+                        "\"tun_gro\":false"
+@@ -2656,6 +2660,12 @@ test_ini_json_scalar_parity(void)
+     ASSERT_EQ_INT((int)a.recv_rate_limit, (int)b.recv_rate_limit,
+                   "parity advanced recv_rate_limit");
+     ASSERT_EQ_INT(a.udp_gso, b.udp_gso, "parity advanced udp_gso");
++    ASSERT_EQ_INT(a.dscp_priority, b.dscp_priority, "parity dscp_priority");
++    ASSERT_EQ_INT(a.dscp_priority, 1, "dscp_priority nondefault");
++    ASSERT_EQ_INT(strcmp(a.path_endpoints_file, b.path_endpoints_file), 0,
++                  "parity advanced path_endpoints_file");
++    ASSERT_EQ_INT(strcmp(a.path_endpoints_file, "/run/mqvpn-paths.json"), 0,
++                  "path_endpoints_file is non-default");
+     ASSERT_EQ_INT(a.udp_gro, b.udp_gro, "parity advanced udp_gro");
+     ASSERT_EQ_INT(a.tun_offload, b.tun_offload, "parity advanced tun_offload");
+     ASSERT_EQ_INT(a.tun_gro, b.tun_gro, "parity advanced tun_gro");
+diff --git a/website/guide/configuration.md b/website/guide/configuration.md
+index bcd2ca2..c80fb23 100644
+--- a/website/guide/configuration.md
++++ b/website/guide/configuration.md
+@@ -393,6 +393,14 @@ In JSON, the section is a `"hybrid"` object with snake_case keys (`enabled`, `tc
+ 
+ ### `[Advanced]`
+ 
++`PathEndpointsFile` (JSON: `advanced.path_endpoints_file`, default empty) is an
++optional Linux administrator-owned endpoint manifest. Its `paths` array contains
++`interface`, numeric IP `address`, and UDP `port`. Each configured interface must
++occur exactly once. Missing, malformed, insecure, or ambiguous entries fail closed.
++The POSIX transport copies its endpoint at path creation/re-add; existing native
++path lifecycle and QUIC validation still apply. Empty preserves the server address
++behavior. Updating this file alone does not replace an already active path.
++
+ | Key | Description | Default |
+ |-----|-------------|---------|
+ | `RecvRateLimit` | Conn-level receive-rate cap in bytes/sec; bounds the aggregate QUIC receive window to `rate x RTT`. Client-side only — the server ignores it (a server-side cap would throttle client upload). Maximum `10000000000` (10 GB/s); larger values are rejected with a warning and the key falls back to `0`. Leave `0` unless memory-constrained (mobile clients set this internally) | `0` (off) |
+@@ -611,3 +619,8 @@ forwarding settings even if the configuration has been changed or deleted.
+ When installing manually, keep `mqvpn-server-nat.sh` and `mqvpn-nat-config`
+ together in the installation's `lib/mqvpn` directory.
+ :::
++
++`[Advanced] DscpPriority = true` (`advanced.dscp_priority`) enables local
++seven-priority STREAM/DATAGRAM queue ordering and encrypted UDP DSCP marking.
++It requires `UdpGso = false` on both peers and the matched private XQUIC build.
++The default is false. Scheduling preference does not guarantee maximum delay.
+diff --git a/website/ja/guide/configuration.md b/website/ja/guide/configuration.md
+index 9a350ec..82fac26 100644
+--- a/website/ja/guide/configuration.md
++++ b/website/ja/guide/configuration.md
+@@ -385,6 +385,14 @@ JSON では `"hybrid"` オブジェクトに snake_case キーで指定します
+ 
+ ### `[Advanced]`
+ 
++`PathEndpointsFile`（JSON: `advanced.path_endpoints_file`、既定は空）は、Linuxの
++管理者が所有する経路宛先ファイルです。`paths`配列に`interface`、数値IPの
++`address`、UDPの`port`を指定します。設定した各インターフェースは一度だけ
++記載します。未記載、不正な形式、不適切な権限、重複は拒否します。POSIX転送層は
++経路の作成・再追加時に宛先をコピーし、従来の経路管理とQUICの検証を使用します。
++空の指定は従来のサーバーアドレスを維持します。ファイルの更新だけでは、稼働中の
++経路は変更されません。
++
+ | キー | 説明 | デフォルト |
+ |------|------|-----------|
+ | `RecvRateLimit` | コネクションレベルの受信レート上限（バイト/秒）。QUIC の集約受信ウィンドウを `rate × RTT` に制限します。クライアント側のみ有効 — サーバは無視します（サーバ側で制限するとクライアントのアップロードを絞ってしまうため）。最大値は `10000000000`（10 GB/s）で、それを超える値は警告とともに拒否され `0` にフォールバックします。メモリ制約がある場合を除き `0` のままにしてください（モバイルクライアントは内部で設定します） | `0`（無効） |
+@@ -603,3 +611,8 @@ systemd ユニットは上記の `.conf` パスを使います。内容は INI
+ 手動でインストールする場合は、`mqvpn-server-nat.sh` と `mqvpn-nat-config` を
+ インストール先の `lib/mqvpn` ディレクトリに一緒に配置してください。
+ :::
++
++`[Advanced] DscpPriority = true` (`advanced.dscp_priority`) enables local
++seven-priority STREAM/DATAGRAM queue ordering and encrypted UDP DSCP marking.
++It requires `UdpGso = false` on both peers and the matched private XQUIC build.
++The default is false. Scheduling preference does not guarantee maximum delay.
+diff --git a/src/packet_qos.h b/src/packet_qos.h
+new file mode 100644
+index 0000000..b916c96
+--- /dev/null
++++ b/src/packet_qos.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: Apache-2.0
++/* Local DSCP mapping for the automatically classified seven WAN priorities.
++ * ECN is independent. Unrecognised DSCP uses ordinary best-effort urgency. */
++#ifndef MQVPN_PACKET_QOS_H
++#define MQVPN_PACKET_QOS_H
++#include <stddef.h>
++#include <stdint.h>
++static inline uint8_t mqvpn_packet_dscp(const uint8_t *p, size_t n)
++{
++    if (n >= 20 && (p[0] >> 4) == 4) return p[1] >> 2;
++    if (n >= 40 && (p[0] >> 4) == 6)
++        return (uint8_t)(((p[0] & 15) << 2) | (p[1] >> 6));
++    return 0;
++}
++static inline uint8_t mqvpn_dscp_urgency(uint8_t dscp)
++{
++    switch (dscp) {
++    case 48: return 0;
++    case 46: return 1;
++    case 16: return 2;
++    case 18: return 3;
++    case 34: return 4;
++    case 0: return 5;
++    case 10: return 6;
++    case 1: return 7;
++    default: return 5;
++    }
++}
++static inline uint8_t mqvpn_urgency_dscp(uint8_t urgency)
++{
++    static const uint8_t map[8] = {48, 46, 16, 18, 34, 0, 10, 1};
++    return urgency < 8 ? map[urgency] : 0;
++}
++#endif
+diff --git a/src/platform/linux/path_endpoints.h b/src/platform/linux/path_endpoints.h
+new file mode 100644
+index 0000000..decde06
+--- /dev/null
++++ b/src/platform/linux/path_endpoints.h
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright (c) 2026 mp0rta and mqvpn contributors
++#ifndef MQVPN_PATH_ENDPOINTS_H
++#define MQVPN_PATH_ENDPOINTS_H
++
++#include "json_util.h"
++#include "mqvpn_bind_posix.h"
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* The platform owns endpoint admission and sockets. The core remains
++ * sans-I/O; native QUIC path challenge/response validates every new path.
++ * Failure is closed when a manifest is configured, including a missing
++ * interface entry. No DNS or untrusted log-derived address is admitted. */
++static inline int
++platform_path_endpoint(const char *file, const char *iface,
++                       struct sockaddr_storage *address, socklen_t *length)
++{
++    *length = 0;
++    if (!file[0]) return 0;
++    int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (fd < 0) return -1;
++    struct stat st;
++    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
++        (st.st_mode & 0022) || st.st_size < 2 || st.st_size > 65536) {
++        close(fd);
++        errno = EACCES;
++        return -1;
++    }
++    size_t size = (size_t)st.st_size;
++    char *data = malloc(size);
++    if (!data) {
++        close(fd);
++        return -1;
++    }
++    size_t got = 0;
++    while (got < size) {
++        ssize_t n = read(fd, data + got, size - got);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) break;
++        got += (size_t)n;
++    }
++    close(fd);
++    yyjson_doc *doc = got == size ? yyjson_read(data, size, 0) : NULL;
++    free(data);
++    int result = -1;
++    if (!doc) return result;
++    yyjson_val *root = yyjson_doc_get_root(doc);
++    yyjson_val *paths = yyjson_obj_get(root, "paths");
++    if (!yyjson_is_arr(paths) || yyjson_arr_size(paths) > MQVPN_MAX_PATHS)
++        goto done;
++    yyjson_arr_iter it = yyjson_arr_iter_with(paths);
++    yyjson_val *row;
++    while ((row = yyjson_arr_iter_next(&it)) != NULL) {
++        char name[16], ip[INET6_ADDRSTRLEN];
++        int port;
++        if (!yyjson_is_obj(row) || yyjson_get_len(yyjson_obj_get(row, "interface")) >= sizeof(name) ||
++            json_copy_str(yyjson_obj_get(row, "interface"), name, sizeof(name)) < 0 ||
++            yyjson_get_len(yyjson_obj_get(row, "address")) >= sizeof(ip) ||
++            json_copy_str(yyjson_obj_get(row, "address"), ip, sizeof(ip)) < 0 ||
++            json_get_int(yyjson_obj_get(row, "port"), &port) < 0 || port < 1 || port > 65535)
++            goto done;
++        if (strcmp(name, iface) != 0) continue;
++        if (*length) goto done; /* duplicate interface selection is ambiguous */
++        memset(address, 0, sizeof(*address));
++        struct sockaddr_in *v4 = (struct sockaddr_in *)address;
++        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)address;
++        if (inet_pton(AF_INET, ip, &v4->sin_addr) == 1) {
++            v4->sin_family = AF_INET;
++            v4->sin_port = htons((uint16_t)port);
++            *length = sizeof(*v4);
++        } else if (inet_pton(AF_INET6, ip, &v6->sin6_addr) == 1) {
++            v6->sin6_family = AF_INET6;
++            v6->sin6_port = htons((uint16_t)port);
++            *length = sizeof(*v6);
++        } else {
++            goto done;
++        }
++    }
++    if (*length) result = 0;
++done:
++    yyjson_doc_free(doc);
++    if (result < 0) *length = 0;
++    return result;
++}
++#endif
+diff --git a/tests/test_path_endpoints.c b/tests/test_path_endpoints.c
+new file mode 100644
+index 0000000..7f66cac
+--- /dev/null
++++ b/tests/test_path_endpoints.c
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright (c) 2026 mp0rta and mqvpn contributors
++#undef NDEBUG
++#include "platform/linux/path_endpoints.h"
++#include <assert.h>
++#include <stdio.h>
++
++static void
++fixture(const char *file, const char *json)
++{
++    FILE *stream = fopen(file, "w");
++    assert(stream);
++    assert(fputs(json, stream) >= 0);
++    assert(fclose(stream) == 0);
++}
++
++int
++main(void)
++{
++    char file[] = "/tmp/mqvpn-endpoints-XXXXXX";
++    int fd = mkstemp(file);
++    assert(fd >= 0);
++    close(fd);
++    struct sockaddr_storage address;
++    socklen_t length;
++    fixture(file, "{\"paths\":[{\"interface\":\"wan_a\",\"address\":\"192.0.2.10\",\"port\":443},"
++                  "{\"interface\":\"wan_b\",\"address\":\"198.51.100.20\",\"port\":8443}]}");
++    assert(platform_path_endpoint(file, "wan_b", &address, &length) == 0);
++    assert(length == sizeof(struct sockaddr_in));
++    struct sockaddr_in *v4 = (struct sockaddr_in *)&address;
++    assert(ntohs(v4->sin_port) == 8443);
++    assert(v4->sin_addr.s_addr == inet_addr("198.51.100.20"));
++    assert(platform_path_endpoint(file, "missing", &address, &length) < 0 && !length);
++    assert(chmod(file, 0666) == 0);
++    assert(platform_path_endpoint(file, "wan_b", &address, &length) < 0);
++    assert(chmod(file, 0600) == 0);
++    fixture(file, "{\"paths\":[{\"interface\":\"wan_a\",\"address\":\"192.0.2.10\",\"port\":443},"
++                  "{\"interface\":\"wan_a\",\"address\":\"198.51.100.20\",\"port\":8443}]}");
++    assert(platform_path_endpoint(file, "wan_a", &address, &length) < 0 && !length);
++    fixture(file, "{\"paths\":[{\"interface\":\"wan_a\",\"address\":\"127.0.0.1\",\"port\":70000}]}");
++    assert(platform_path_endpoint(file, "wan_a", &address, &length) < 0);
++    fixture(file, "not JSON");
++    assert(platform_path_endpoint(file, "wan_a", &address, &length) < 0);
++    assert(platform_path_endpoint("", "wan_a", &address, &length) == 0 && !length);
++    unlink(file);
++    assert(platform_path_endpoint(file, "wan_a", &address, &length) < 0);
++    printf("endpoint selection, legacy default, malformed and insecure input: PASS\n");
++    return 0;
++}

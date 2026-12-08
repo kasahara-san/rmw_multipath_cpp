@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+project="$repo"
+command=${1:-help}
+[[ $# -eq 0 ]] || shift
+
+usage() {
+  cat <<'EOF'
+usage: ./multipath COMMAND [ARGS]
+
+Getting started (each PC):
+  setup [INIT OPTIONS]            build, create the node file, start the Router service
+  pair code                       print this PC's pairing code
+  pair add CODE                   add the other PC from its pairing code
+  sudo ./multipath omr-server --peer-id ID   control PC only: provision the
+                                  OpenMPTCProuter Server (root, once)
+  sudo ./multipath enroll         enroll the multipath network service (root, once)
+  ./multipath verify              control PC: two-PC check through OpenMPTCProuter
+
+Then use ROS as with any RMW:
+  export RMW_IMPLEMENTATION=rmw_multipath_cpp
+  ros2 run demo_nodes_cpp talker
+
+Other commands:
+  install                         build the RMW in the local workspace
+  init [--id ID] [--role ROLE]    (re)create ~/.config/rmw_multipath/node.json5
+  start [CONFIG]                  run the Router in the foreground
+  stop                            stop the Router owned by this user
+  status [CONFIG]                 show Router and network backend status
+  validate [CONFIG]               validate a node configuration
+  render [CONFIG] [OUTPUT]        render generated runtime files
+  env [CONFIG]                    print the shell command used by ROS terminals
+  examples                        list configuration examples
+  docs                            print the documentation index
+  help                            show this help
+
+CONFIG defaults to RMW_MULTIPATH_CONFIG_FILE, ~/.config/rmw_multipath/node.json5,
+then /etc/rmw-multipath/node.json5.
+EOF
+}
+
+launcher() {
+  env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" python3 -m multipath.launcher "$@"
+}
+
+config_option() {
+  [[ $# -le 1 ]] || { echo "multipath: too many arguments" >&2; exit 2; }
+  if [[ $# -eq 1 ]]; then
+    [[ -r $1 ]] || { echo "multipath: cannot read $1" >&2; exit 2; }
+    printf -- '--config\n%s\n' "$(realpath -- "$1")"
+  fi
+}
+
+case "$command" in
+  install)
+    exec bash "$project/bringup/install.sh" "$@"
+    ;;
+  setup)
+    [[ $(id -u) -ne 0 ]] || { echo 'run setup as the ROS user (it asks for sudo only when needed)' >&2; exit 2; }
+    if [[ ! -x $project/install/rmw_multipath_cpp/lib/rmw_multipath_cpp/rmw_zenohd ]]; then
+      bash "$project/bringup/install.sh"
+    fi
+    if ! launcher validate >/dev/null 2>&1; then
+      launcher init "$@"
+    fi
+    bash "$project/bringup/install-router-user-service.sh"
+    systemctl --user restart rmw-multipath-router.service
+    cat <<EOF
+
+The Router runs as a user service and starts at every login.
+To connect another PC, run on both PCs:
+  ./multipath pair code          # show this PC's code
+  ./multipath pair add CODE      # paste the other PC's code
+Then enroll the network service once on each PC:
+  sudo ./multipath enroll
+
+This PC's pairing code:
+EOF
+    launcher pair code
+    ;;
+  init)
+    exec env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" \
+      python3 -m multipath.launcher init "$@"
+    ;;
+  pair)
+    sub=${1:-}
+    [[ $sub == code || $sub == add ]] || { echo 'usage: ./multipath pair code | pair add CODE' >&2; exit 2; }
+    launcher pair "$@"
+    if [[ $sub == add ]] && systemctl --user is-enabled rmw-multipath-router.service >/dev/null 2>&1; then
+      systemctl --user restart rmw-multipath-router.service
+      echo 'Router restarted with the new peer.'
+    fi
+    ;;
+  enroll)
+    exec bash "$project/bringup/enroll.sh" "$@"
+    ;;
+  omr-server)
+    [[ $(id -u) -eq 0 ]] || { echo 'run with sudo: sudo ./multipath omr-server --peer-id ID' >&2; exit 2; }
+    exec python3 "$project/bringup/provision-omr-server.py" "$@"
+    ;;
+  verify)
+    exec python3 "$project/tests/omr_two_pc_verify.py" "$@"
+    ;;
+  validate|status)
+    mapfile -t option < <(config_option "$@")
+    exec env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" \
+      python3 -m multipath.launcher "$command" "${option[@]}"
+    ;;
+  render)
+    [[ $# -le 2 ]] || { echo "multipath: render takes [CONFIG] [OUTPUT]" >&2; exit 2; }
+    args=(render)
+    if [[ $# -ge 1 && -n $1 ]]; then
+      mapfile -t option < <(config_option "$1")
+      args+=("${option[@]}")
+    fi
+    [[ $# -lt 2 ]] || args+=(--output "$2")
+    exec env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" \
+      python3 -m multipath.launcher "${args[@]}"
+    ;;
+  start)
+    exec bash "$project/bringup/start.sh" "$@"
+    ;;
+  stop)
+    if systemctl --user is-active rmw-multipath-router.service >/dev/null 2>&1; then
+      exec systemctl --user stop rmw-multipath-router.service
+    fi
+    exec bash "$project/bringup/stop.sh"
+    ;;
+  env)
+    if [[ $# -ge 1 ]]; then
+      printf 'source %q %q\n' "$project/bringup/activate-rmw.sh" "$(realpath -- "$1")"
+    else
+      printf 'source %q\n' "$project/bringup/activate-rmw.sh"
+    fi
+    ;;
+  examples)
+    printf '%s\n' "$project/examples/README.md"
+    ;;
+  docs)
+    printf '%s\n' "$project/docs/README.md"
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "multipath: unknown command: $command" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

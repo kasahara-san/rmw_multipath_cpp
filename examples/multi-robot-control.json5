@@ -1,0 +1,30 @@
+// One server with two independently identified robot PCs.
+{
+  schema_version: 3,
+  node: { id: "control", role: "server", ros_domain_id: 0, logical_domain: 42 },
+  peers: [
+    { id: "robot-a", zenoh_id: "334adc36ef579b5b2199c9e40f5799de", namespaces: ["/robot_a"] },
+    { id: "robot-b", zenoh_id: "77fea580c7099d55b284bfe00d2760da", namespaces: ["/robot_b"] },
+  ],
+  omr: { role: "server", interfaces: "auto", discovery: "multicast" },
+  communication: {
+    classes: {
+      command: { priority: 1, reliability: "reliable", transport: "mpquic" },
+      telemetry: { priority: 4, reliability: "best_effort", transport: "mpquic", maximum_frequency_hz: 20 },
+    },
+    rules: [
+      { kind: "topic", name: "/robot_a/pose", type: "geometry_msgs/msg/PoseStamped",
+        class: "telemetry", from: "robot-a", to: "control" },
+      { kind: "service", name: "/robot_a/reset", type: "std_srvs/srv/Trigger",
+        class: "command", from: "control", to: "robot-a" },
+      { kind: "action", name: "/robot_a/fibonacci", type: "example_interfaces/action/Fibonacci",
+        class: "command", from: "control", to: "robot-a" },
+      { kind: "topic", name: "/robot_b/pose", type: "geometry_msgs/msg/PoseStamped",
+        class: "telemetry", from: "robot-b", to: "control" },
+      { kind: "service", name: "/robot_b/reset", type: "std_srvs/srv/Trigger",
+        class: "command", from: "control", to: "robot-b" },
+      { kind: "action", name: "/robot_b/fibonacci", type: "example_interfaces/action/Fibonacci",
+        class: "command", from: "control", to: "robot-b" },
+    ],
+  },
+}

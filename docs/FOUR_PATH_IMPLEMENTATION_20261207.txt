@@ -1,0 +1,236 @@
+rmw_multipath_cpp 4経路対応 実装・検証記録
+更新日: 2026-12-07 JST
+総合判定: PARTIAL
+
+1. 判定の境界
+
+Wi-Fi 1、Wi-Fi 2、Rajantの3経路については、実機2台でROS 2、MPTCP、
+MPQUICのペイロードが実際に通過したことを確認した。povo USBテザリングは
+独立したモバイル回線として接続できたが、大学ネットワークの外部着信が管制PCへ
+到達しない。このため、povo単独ROS通信と4経路同時通信は、現在のネットワーク
+条件ではUNSUPPORTEDである。外部VPS、追加VPN、Tailscale中継、広範囲な公開
+ポートは使用していない。
+
+JSON5 Schema v3、Zenoh Class Guard v25、PCごとに1個のZenoh Router、相手PC
+ごとに1個のOMR管理MQVPN/XQUICプロセスとTUN、管制側OMR Server、建機側
+OMR Routerという構成を維持した。ROSノード側のソース変更は不要である。
+
+2. 構成
+
+  管制PC ROS 2 application
+            |
+  rmw_multipath_cpp -- Unix socket -- Zenoh Router 1個
+            |
+  OMR Server / shared MQVPN-XQUIC TUN
+      |           |             |                    |
+   Wi-Fi 1     Wi-Fi 2       Rajant          大学ネットワーク
+      |           |             |                    X 外部着信遮断
+   Wi-Fi 1     Wi-Fi 2       Rajant          Internet / povo
+      |           |             |                    |
+  OMR Router / shared MQVPN-XQUIC TUN <- USBテザリング
+            |
+  Zenoh Router 1個 -- rmw_multipath_cpp -- 建機PC ROS 2 application
+
+前半3経路は直接L2経路である。Rajant内部のメッシュ制御はRajantに任せ、
+rmw_multipath_cppからは1本の論理経路として扱う。第4経路はNATを含む非対称な
+Internet経路である。
+
+3. 実インターフェース
+
+管制PC:
+- Wi-Fi 1: wlx020000000a01, 192.168.50.20/24 + RFC3927
+- Wi-Fi 2: wlx020000000a02, 192.168.51.20/24 + RFC3927
+- Rajant: enp0s31f6, 192.168.62.20/24 + RFC3927
+- 大学: wlp0s20f3, DHCP 192.168.11.40/24, 外部IPv4 203.0.113.10
+
+建機PC:
+- Wi-Fi 1: enx020000000b01, 192.168.50.10/24 + RFC3927
+- Wi-Fi 2: enx020000000b02, 192.168.51.10/24 + RFC3927
+- Rajant: enx020000000b03, 192.168.62.10/24 + RFC3927
+- povo USB: enx020000000b04, DHCP 10.52.104.7/24,
+  gateway 10.52.104.64, 外部IPv4 198.51.100.20および198.51.100.21
+- OMR Router guest: eth4で10.52.104.56/24をDHCP取得
+
+機器名、アドレス、MACアドレスはサンプルJSON5とroot登録にのみ置き、汎用RMW、
+ポリシー、ネットワークマネージャにはハードコードしていない。
+
+4. 設定とroot登録
+
+利用者設定:
+- examples/letnote-v3-control.json5
+- examples/letnote-v3-robot.json5
+
+root管理設定:
+- /etc/multipath/addressing.json
+- /etc/multipath/peer-network.json
+- /etc/multipath/omr-links.json（建機側）
+- /etc/rmw-multipath/omr-agent.json
+- /etc/rmw-multipath/letnote-*/backend.json
+
+両端のbackend allowed_interfacesへWi-Fi 1、Wi-Fi 2、Rajant、大学／povoを登録
+した。大学側は既定経路を変更せず、TCP 29991（mTLS認証）、UDP 57005
+（MQVPN/XQUIC）、TCP 65281（MPTCP/Shadowsocks）だけをUPnPとnftables DNAT
+の対象にする。povo側はrouted DHCPとして扱う。
+
+5. 汎用コードの変更
+
+- managed_endpoints.py: root登録済みrouted endpointとdirect endpointを分離して
+  検証し、4インターフェース探索時の認証済みendpoint leaseを管理する。
+- peer_discovery.py: static bootstrapを登録インターフェースへ束縛し、異なる経路の
+  アドレスを総当たりする誤探索を防ぐ。
+- omr_links.py / omr-l2-sync: routed DHCP、OMR guestのアドレスとgateway、
+  staleな固定UCI値の除去を扱う。
+- peer_network.py / omr-peer-paths: OMR guestが非link-local DHCPアドレスとgatewayを
+  得たときだけrouted providerを採用する。
+- routed_ingress.py: 登録済み3ポートだけのUPnP mappingとOMR Server namespaceへの
+  DNATを管理する。
+- mptcp_paths.py: OMR環境のkernel/iproute表現を許容しながら、他管理者のendpointを
+  変更しない。
+- prepare-zenoh-guard.py / zenoh-session-link-control.patch: WAN endpoint再試行を
+  process全体で1ジョブに制限し、接続済みlocatorを再試行対象から除外する。
+  修正前は15秒ごとにconnectorが増え、同一class linkが16本まで重複してService／
+  Action classを圧迫した。修正後はTCP 28000、TCP 28001、TCP 28002、UDP 28002が
+  1本ずつで安定する。
+- managed.py、protocol_control.py、omr-multipath-mqvpn: heterogeneous pathで分割
+  されたBest Effortセンサデータを再構成できるよう、MQVPNのbounded reorderを
+  MaxWaitMs=500、CapPackets=8192へ変更した。ROS QoSは変更しない。修正前の
+  50 ms／1024 packetでは50 KiBサンプルが0件、修正後は48/50件届いた。
+
+6. ROS 2通信
+
+3経路が同時に有効な最終試験はPASS:
+- Service応答: 42
+- Reliable Transient Local: subscription作成前のsampleを取得
+- Best Effort Topic: 受信
+- Action: Goal受理、Feedback、Result=SUCCEEDED、Cancel、status=CANCELED
+- ACL: 未許可Topic、Service、parameter service、payloadをWANで遮断
+- MQVPN再起動後もZenoh RouterとROSノードを再起動せず、同じ試験がPASS
+
+各単独経路:
+- Wi-Fi 1: PASS
+- Wi-Fi 2: PASS
+- Rajant: PASS
+- povo: UNSUPPORTED（大学側外部着信遮断）
+
+7. MPTCP
+
+3経路試験はPASS:
+- 16,777,216 byteを送受信し、内容を照合
+- Linux native MPTCP socketとDSSを確認
+- Wi-Fi 1 DSS payload: 1,411,080 byte
+- Wi-Fi 2 DSS payload: 1,733,332 byte
+- Rajant DSS payload: 38,935,080 byte
+
+4経路MPTCPはUNSUPPORTED。povoから大学側TCP 29991／65281への接続がtimeoutし、
+MPTCP subflowを開始できないためである。
+
+8. MPQUIC
+
+3経路試験はPASS:
+- 100 KiB、30 Hz、40秒のpublisher: 1,200 message、119,986,800 byte
+- publisher動作中に作り直したsubscriber 1: 155 message、15,498,295 byte
+- subscriber 2: 154 message、15,398,306 byte
+- 別のcapture負荷でWi-Fi 1 outer UDP: 723,230 byte
+- Wi-Fi 2 outer UDP: 923,958 byte
+- Rajant outer UDP: 4,586,903 byte
+- 同じMQVPNプロセス／TUNで3つのactive pathを使用
+
+修正前に連続subscriberが0件となったFAILは証跡として残している。原因は
+subscriberの寿命ではなく、WLBで分割片を異種経路へ送ったときのMQVPN reorder
+window不足だった。500 ms／8192 packetへ変更後、連続2回ともPASSした。
+
+4経路MPQUICはUNSUPPORTED。povoから大学側UDP 57005へ5 packetを送信したが、
+管制PCの大学インターフェースでは0 packetだった。
+
+9. 動的切断・復旧
+
+kernel USB network-driver unbind/bindによる結果:
+- Wi-Fi 1: 除去4.417 s、復旧12.243 s
+- Wi-Fi 2: 除去4.216 s、復旧10.638 s
+- Rajant: 除去4.616 s、復旧13.846 s
+- Wi-Fi 1とWi-Fi 2を同時除去: Rajant上で既存Service、Action、Cancel PASS、
+  両Wi-Fiは11.646 sで復旧
+- povo USB: hostとOMR guestのDHCPは1.764 sで復旧。公衆側payloadは未成立のため
+  device/DHCP復旧だけをPASSとする
+
+これらの試験でZenoh RouterとROSノードは再起動していない。MQVPN再起動試験でも
+Routerを再起動せず4 class linkが復旧した。再起動後47.266秒間、両端のWAN linkは
+常に4本（class link数）で、重複は発生しなかった。
+
+10. povo／大学ネットワークの実測
+
+PASS:
+- povo USB DHCP、default gateway、独立したモバイル外部IPv4
+- 大学側Internet egress
+- exact UPnP mappingの設定と照会
+- host／OMR guestのUSB切断復旧
+
+FAIL:
+- povoから大学外部IPv4:TCP 29991: 5.005秒timeout
+- povoから大学外部IPv4:TCP 65281: 5.005秒timeout
+- povoから大学外部IPv4:UDP 57005: 5回送信、管制PC capture 0
+- 管制PC大学側にはglobal IPv6がなく、povoのglobal IPv6との直接接続も不可
+
+結論: 大学の外部境界または上位NAT/firewallで着信がhostより前に遮断されている。
+必要条件は、管理者がTCP 29991、TCP 65281、UDP 57005を192.168.11.40へ到達
+可能にすること、または同等のpublic/routed endpointを提供することである。
+
+11. buildと自動試験
+
+- PYTHONPATH=control python3 -m pytest -q tests: 両PCで188/188 PASS
+- ./build.sh: 両x86_64 PCでPASS
+- Guard v25のWAN retry重複防止testを追加
+- MQVPN reorder生成値のtestを更新
+- Router restart count: 両PCとも0
+
+12. 起動・状態確認・停止
+
+  cd /home/common/com_env/rmw_multipath
+  source bringup/activate-rmw.sh examples/letnote-v3-control.json5
+  export RMW_IMPLEMENTATION=rmw_multipath_cpp
+  ros2 run demo_nodes_cpp talker
+
+建機側はletnote-v3-robot.json5を使う。常駐Router:
+
+  systemctl --user start rmw-multipath-router.service
+  systemctl --user status rmw-multipath-router.service
+
+状態:
+
+  PYTHONPATH=control python3 -m multipath status \
+    --config examples/letnote-v3-control.json5
+  cat /run/multipath-peer-network/status.json
+  systemctl status rmw-multipath-omr.service multipath-peer-network.service
+  ros2 topic list
+  ros2 service list
+  ros2 action list
+
+停止:
+
+  systemctl --user stop rmw-multipath-router.service
+
+system既定RMWは変更していない。従来RMWへは新しいterminalで環境を選び直す。
+
+13. 未解決・未実施
+
+- 大学着信条件が変わるまで、povo単独ROS、4経路MPTCP DSS、4経路MPQUIC、
+  povo fault中のpayload continuityはUNSUPPORTED。
+- Wi-Fi 1へ切り替えたfresh clientが、切替前のTransient Local historyを取得できな
+  かった旧試験はFAILとして保持する。live Topic／Service／Actionは通る。
+- smartphoneの物理抜線、管制PC再起動、2台同時cold bootはNOT_RUN。
+- OperaSim-PhysX/Nav2 processが現在動作しておらず、シミュレータであることを確認
+  できなかったため移動Goalは送っていない。generic ROS harnessのみPASS。
+
+14. 主な証跡
+
+- evidence/four-path-20261207/ros-final/client-after-reorder.json
+- evidence/four-path-20261207/link-stability/report.json
+- evidence/four-path-20261207/mptcp-three-path/report.json
+- evidence/four-path-20261207/mpquic-repeat-corrected/report.json
+- evidence/four-path-20261207/mpquic-repeat-corrected/pcap-summary.json
+- evidence/four-path-20261207/single-path/
+- evidence/four-path-20261207/fault-recovery/report.json
+- evidence/four-path-20261207/povo-internet/report.json
+- evidence/four-path-20261207/povo-internet/control-capture.pcap
+
+password、秘密鍵、PSKは文書、evidence、Git管理対象へ含めていない。

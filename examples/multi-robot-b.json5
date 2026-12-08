@@ -1,0 +1,24 @@
+// Robot-side companion for multi-robot-control.json5.
+{
+  schema_version: 3,
+  node: {
+    id: "robot-b", role: "router", ros_domain_id: 0, logical_domain: 42,
+    router_id: "77fea580c7099d55b284bfe00d2760da",
+  },
+  peers: [{ id: "control", zenoh_id: "83d315a9a4264c91b9b4b45ea88b30c5" }],
+  omr: { role: "router", interfaces: "auto", discovery: "multicast" },
+  communication: {
+    classes: {
+      command: { priority: 1, reliability: "reliable", transport: "mpquic" },
+      telemetry: { priority: 4, reliability: "best_effort", transport: "mpquic", maximum_frequency_hz: 20 },
+    },
+    rules: [
+      { kind: "topic", name: "/robot_b/pose", type: "geometry_msgs/msg/PoseStamped",
+        class: "telemetry", from: "robot-b", to: "control" },
+      { kind: "service", name: "/robot_b/reset", type: "std_srvs/srv/Trigger",
+        class: "command", from: "control", to: "robot-b" },
+      { kind: "action", name: "/robot_b/fibonacci", type: "example_interfaces/action/Fibonacci",
+        class: "command", from: "control", to: "robot-b" },
+    ],
+  },
+}

@@ -1,0 +1,40 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -218,3 +218,37 @@
+         false => libc::strlen(ptr),
+     }
+ }
++
++/// Identifies the opt-in multipath priority/reliability link guard.
++#[no_mangle]
++pub extern "C" fn z_multipath_qos_guard_version() -> u32 { 25 }
++
++/// Close one class's links through Zenoh's existing multilink API.
++#[no_mangle]
++pub extern "C" fn z_multipath_reconnect_priority(session: &z_loaned_session_t, priority: u8) -> i32 {
++    use crate::transmute::RustTypeRef;
++    match session.as_rust_type_ref().multipath_close_priority_links(priority) {
++        Ok(count) => count as i32,
++        Err(error) => {crate::report_error!("Multipath link reconnect failed: {}", error); -1}
++    }
++}
++
++/// Close one reserved endpoint class, independently of user priority.
++#[no_mangle]
++pub extern "C" fn z_multipath_reconnect_class(session: &z_loaned_session_t, port: u16) -> i32 {
++    use crate::transmute::RustTypeRef;
++    match session.as_rust_type_ref().multipath_close_class_links(port) {
++        Ok(count) => count as i32,
++        Err(error) => {crate::report_error!("Multipath class reconnect failed: {}", error); -1}
++    }
++}
++
++/// Retry every configured WAN connector even when no transport currently exists.
++#[no_mangle]
++pub extern "C" fn z_multipath_retry_wan_endpoints(session: &z_loaned_session_t) -> i32 {
++    use crate::transmute::RustTypeRef;
++    match session.as_rust_type_ref().multipath_retry_wan_endpoints() {
++        Ok(count) => count as i32,
++        Err(error) => {crate::report_error!("Multipath WAN endpoint retry failed: {}", error); -1}
++    }
++}

@@ -1,0 +1,172 @@
+import copy
+import json
+from pathlib import Path
+
+import pytest
+import json5
+
+from multipath.config import ConfigError, expand_rules, load, peer_runtime, validate
+from multipath.router import generate
+
+
+ROOT = Path(__file__).parents[1]
+
+
+def minimal():
+    return load(ROOT / "examples/minimal.json5")
+
+
+def minimal_source():
+    return json5.loads((ROOT / "examples/minimal.json5").read_text())
+
+
+def test_all_json5_examples_validate_and_generate(tmp_path):
+    for source in sorted((ROOT / "examples").glob("*.json5")):
+        data = load(source)
+        output = tmp_path / source.stem
+        manifest = generate(data, output)
+        assert manifest["router_processes"] == 1
+        assert manifest["local_relay_processes"] == 0
+        assert Path(manifest["files"]["router.json5"]).is_file()
+
+
+def test_session_uses_official_peer_gossip_and_loopback_p2p(tmp_path):
+    manifest = generate(minimal(), tmp_path)
+    session = json.loads(Path(manifest["files"]["session.json5"]).read_text())
+    assert session["mode"] == "peer"
+    assert session["scouting"]["gossip"]["enabled"] is True
+    assert session["scouting"]["gossip"]["autoconnect"]["peer"] == ["peer"]
+    assert session["listen"]["endpoints"] == ["tcp/127.0.0.1:0"]
+    assert session["connect"]["endpoints"][0].startswith("unixsock-stream/")
+
+
+def test_one_router_contains_local_and_wan_boundaries(tmp_path):
+    manifest = generate(minimal(), tmp_path)
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    assert router["mode"] == "router"
+    assert sum(value.startswith("unixsock-stream/") for value in router["listen"]["endpoints"]) == 1
+    subjects = {value["id"]: value for value in router["access_control"]["subjects"]}
+    assert subjects["local"]["link_protocols"] == ["unixsock-stream"]
+    assert subjects["robot"]["zids"] == ["cd996a636a049b7cf64225fabb928f77"]
+    assert router["access_control"]["default_permission"] == "deny"
+
+
+def test_omr_application_addresses_are_used_for_host_zenoh_endpoints(tmp_path):
+    data = load(ROOT / "examples/letnote-v3-control.json5")
+    manifest = generate(data, tmp_path)
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    tcp = [value for value in router["listen"]["endpoints"] if value.startswith("tcp/")]
+    assert tcp and all(value.startswith("tcp/10.249.0.1:") for value in tcp)
+    subjects = {value["id"]: value for value in router["access_control"]["subjects"]}
+    assert subjects["letnote-robot"]["interfaces"] == ["br-rmw-omrs"]
+
+
+def test_auto_peer_interface_never_invents_an_omr_internal_host_acl(tmp_path):
+    data = minimal()
+    manifest = generate(data, tmp_path)
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    subjects = {value["id"]: value for value in router["access_control"]["subjects"]}
+    assert "interfaces" not in subjects["robot"]
+
+
+def test_network_qos_matches_upstream_schema_and_acl_keeps_replies(tmp_path):
+    manifest = generate(minimal(), tmp_path)
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    assert all("reply" not in row["messages"] for row in router["qos"]["network"])
+    assert any("reply" in row["messages"] for row in router["access_control"]["rules"])
+
+
+def test_network_qos_uses_only_local_class_metadata(tmp_path):
+    data = load(ROOT / "examples/letnote-v3-control.json5")
+    manifest = generate(data, tmp_path)
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    overwrites = [row["overwrite"] for row in router["qos"]["network"]]
+    expected = {row["port"] for row in data["communication"]["classes"].values()}
+    assert {row["multipath_class"] for row in overwrites} == expected
+    assert all("multipath_ordered" not in row for row in overwrites)
+
+
+def test_best_effort_class_has_reliable_graph_and_udp_payload_lanes(tmp_path):
+    data = load(ROOT / "examples/letnote-v3-control.json5")
+    manifest = generate(data, tmp_path)
+    state = [row for row in manifest["wan_links"] if row["class"] == "state"]
+    assert {(row["protocol"], row["endpoint"].split("?", 1)[1].split("#", 1)[0])
+            for row in state} == {("tcp", "prio=3;rel=1"), ("udp", "prio=3;rel=0")}
+
+
+def test_class_router_disables_independent_tx_batch_reservations(tmp_path):
+    manifest = generate(load(ROOT / "examples/letnote-v3-control.json5"), tmp_path)
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    assert router["transport"]["link"]["tx"]["queue"]["batching"]["enabled"] is False
+
+
+def test_shared_mpquic_is_one_overlay_per_peer_not_one_per_class(tmp_path):
+    data = validate(minimal_source())
+    manifest = generate(data, tmp_path)
+    omr = json.loads(Path(manifest["files"]["omr.json"]).read_text())
+    assert list(omr["peers"][0]["transports"]).count("mpquic") == 1
+    assert len({row["endpoint"].split(":")[0] for row in manifest["wan_links"]}) >= 1
+    assert len({settings["port"] for settings in data["communication"]["classes"].values()}) == 2
+    assert set(omr["peers"][0]["classes"]) == set(data["communication"]["classes"])
+
+
+def test_pair_runtime_is_symmetric_across_roles():
+    server = load(ROOT / "examples/letnote-v3-control.json5")
+    router = load(ROOT / "examples/letnote-v3-robot.json5")
+    for transport in ("mpquic", "mptcp"):
+        left = peer_runtime(server, "letnote-robot", transport)
+        right = peer_runtime(router, "letnote-control", transport)
+        assert left["subnet"] == right["subnet"]
+        assert left["local_address"] == right["peer_address"]
+        assert left["peer_address"] == right["local_address"]
+        assert left["interface"] == right["interface"]
+
+
+def test_action_expands_to_all_five_ros_interfaces():
+    data = load(ROOT / "examples/letnote-v3-control.json5")
+    expanded = [r for r in expand_rules(data) if r["name"].startswith("/multipath_test/fibonacci/")]
+    assert {r["name"].rsplit("/", 1)[-1] for r in expanded} == {
+        "send_goal", "cancel_goal", "get_result", "feedback", "status"
+    }
+    assert sum(r["kind"] == "service" for r in expanded) == 3
+    assert sum(r["kind"] == "topic" for r in expanded) == 2
+
+
+def test_mptcp_best_effort_requires_two_explicit_acknowledgements():
+    data = minimal_source()
+    data["communication"]["classes"]["telemetry"]["transport"] = "mptcp"
+    with pytest.raises(ConfigError, match="MPTCP is reliable"):
+        validate(data)
+    data["communication"]["classes"]["telemetry"]["allow_reliable_compatibility"] = True
+    with pytest.raises(ConfigError, match="MPTCP is reliable"):
+        validate(data)
+    data["omr"]["transports"]["mptcp"]["reliable_compatibility"] = True
+    validate(data)
+
+
+def test_unknown_and_machine_specific_fields_are_rejected():
+    data = minimal_source()
+    data["unexpected"] = True
+    with pytest.raises(ConfigError, match="unsupported configuration fields"):
+        validate(data)
+    data = minimal_source()
+    data["communication"]["classes"]["reliable"]["port"] = 30000
+    with pytest.raises(ConfigError, match="unsupported class reliable fields"):
+        validate(data)
+
+
+def test_multi_robot_has_distinct_overlays_and_acl_subjects(tmp_path):
+    data = load(ROOT / "examples/multi-robot-control.json5")
+    subnets = {peer_runtime(data, peer["id"], "mpquic")["subnet"] for peer in data["peers"]}
+    assert len(subnets) == 2
+    manifest = generate(data, tmp_path)
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    subjects = {item["id"] for item in router["access_control"]["subjects"]}
+    assert {"local", "robot-a", "robot-b"} <= subjects
+
+
+def test_visualization_section_is_not_part_of_this_package():
+    data = minimal()
+    data["visualization"] = {"heatmap": {"enabled": False}}
+    with pytest.raises(ConfigError):
+        validate(data)

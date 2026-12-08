@@ -1,0 +1,115 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Root-only companion of the host L2 reconciler, using OpenWrt's JSON/UCI.
+set -e
+. /usr/share/libubox/jshn.sh
+payload=$(cat)
+[ "${#payload}" -le 16384 ] || exit 2
+json_load "$payload" || exit 2
+json_select links || exit 2
+json_get_keys entries
+changed=0
+refresh=0
+for entry in $entries; do
+    json_select "$entry"
+    json_get_var id id
+    json_get_var mac guest_mac
+    json_get_var section network_section
+    case "$id" in mp??????????) ;; *) exit 2 ;; esac
+    case "$id" in *[!a-f0-9mp]*) exit 2 ;; esac
+    case "$mac" in [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;; *) exit 2 ;; esac
+    if [ "$(uci -q get multipath.$id.mac || true)" != "$mac" ]; then
+        uci set "multipath.$id=l2_path"
+        uci set "multipath.$id.mac=$mac"
+        uci set "multipath.$id.enabled=1"
+        changed=1
+    fi
+    for address in /sys/class/net/*/address; do
+        [ "$(cat "$address")" = "$mac" ] || continue
+        device=${address%/address};device=${device##*/}
+        if [ -n "$section" ]; then
+            case "$section" in *[!a-zA-Z0-9_]*) exit 2;; esac
+            [ "${#section}" -le 32 ] || exit 2
+            # The administrator enrolls the existing OMR network section.
+            # Refuse to repurpose a section attached to another device.
+            enrolled_device=$(uci -q get "network.$section.device" || true)
+            [ -z "$enrolled_device" ] || [ "$enrolled_device" = "$device" ] || exit 2
+            if [ "$(uci -q get network.$section.proto || true)" != dhcp ] ||
+               [ "$enrolled_device" != "$device" ] ||
+               [ -n "$(uci -q get network.$section.ipaddr || true)$(uci -q get network.$section.netmask || true)$(uci -q get network.$section.gateway || true)" ]; then
+                uci set "network.$section=interface"
+                uci set "network.$section.device=$device"
+                uci set "network.$section.proto=dhcp"
+                # Remove values left by an older static assignment.  UCI can
+                # retain these beside proto=dhcp; netifd ignores them today,
+                # but keeping them makes rollback and status inspection
+                # ambiguous.
+                uci -q delete "network.$section.ipaddr" || true
+                uci -q delete "network.$section.netmask" || true
+                uci -q delete "network.$section.gateway" || true
+                uci set "network.$section.defaultroute=0"
+                uci set "network.$section.peerdns=0"
+                uci set "network.$section.ipv6=0"
+                uci set "network.$section.multipath=on"
+                uci set "network.$section.multipath_weight=100"
+                uci commit network
+                ifdown "$section" >/dev/null 2>&1 || true
+                ifup "$section"
+            fi
+        fi
+        [ -n "$(ip -o -4 address show dev "$device" | awk '$4 ~ /^169[.]254[.]/ {print $4}')" ] || refresh=1
+    done
+    json_select ..
+done
+if [ "$changed" = 1 ]; then
+    uci commit multipath
+fi
+if [ "$changed:$refresh" != 0:0 ]; then
+    /etc/init.d/multipath-addresses reload >/dev/null 2>&1
+fi
+json_init
+json_add_array links
+devices=''
+for address in /sys/class/net/*/address; do
+    device=${address%/address};device=${device##*/}
+    mac=$(cat "$address")
+    # Match only administrator-enrolled MACs, not arbitrary guest interfaces.
+    found=0
+    for section in $(uci -q show multipath | sed -n 's/^multipath\.\([^.=]*\)=l2_path$/\1/p'); do
+        [ "$(uci -q get multipath.$section.mac)" = "$mac" ] && found=1
+    done
+    [ "$found" = 1 ] || continue
+    # An administrative down/up removes Linux's per-device routes even when
+    # Avahi keeps defending the same address. Repair owned source routing
+    # from the current kernel address, rather than wait for another BIND.
+    local_address=$(ip -o -4 address show dev "$device" | awk '$4 ~ /^169[.]254[.]/ {sub(/\/.*/, "", $4);print $4;exit}')
+    index=$(cat "/sys/class/net/$device/ifindex")
+    if [ -n "$local_address" ]; then
+        table=$((60000+index));priority=$((16000+index))
+        ip route replace table "$table" 169.254.0.0/16 dev "$device" src "$local_address" proto 186
+        ip route replace unreachable default table "$table" metric 32767 proto 186
+        if ! ip -4 rule show | awk -v p="$priority:" -v a="$local_address" -v t="$table" '$1==p && $3==a && $NF==t {found=1} END {exit !found}'; then
+            ip rule add pref "$priority" from "$local_address/32" table "$table"
+        fi
+        /usr/libexec/rmw-multipath-autoip/autoip-action.sh RECONCILE "$device" "$local_address"
+    fi
+    devices="${devices:+$devices }$device"
+    json_add_object ''
+    json_add_string interface "$device"
+    json_add_string mac "$mac"
+    connected=0
+    [ "$(cat "/sys/class/net/$device/carrier" 2>/dev/null || true)" != 1 ] || connected=1
+    json_add_boolean carrier "$connected"
+    json_add_int ifindex "$index"
+    json_add_string addresses "$(ip -o -4 address show dev "$device" | awk '{print $4}')"
+    json_add_string gateways "$(ip -4 route show default dev "$device" | awk '$1=="default" && $2=="via" {print $3}')"
+    json_close_object
+done
+if [ "$(uci -q get firewall.multipath_auto.device || true)" != "$devices" ]; then
+    uci -q delete firewall.multipath_auto.device || true
+    for device in $devices; do uci add_list "firewall.multipath_auto.device=$device"; done
+    uci commit firewall
+    /etc/init.d/firewall reload >/dev/null 2>&1
+fi
+json_close_array
+json_dump

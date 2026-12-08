@@ -1,0 +1,134 @@
+KNOWN LIMITATIONS
+Updated: 2026-12-07 JST
+
+1. Platform coverage
+
+The final redesign is built and tested on two x86_64 Ubuntu 22.04 / ROS 2
+Humble PCs. Source and packaging retain aarch64 support, but no current aarch64
+host was reachable; the current aarch64 build is NOT_RUN.
+
+2. Physical test coverage
+
+Wi-Fi 1, Wi-Fi 2 and Rajant now pass separate ROS and simultaneous physical
+payload trials with the role-correct OMR Server/Router. Kernel USB-driver
+detach/rebind of all three direct adapters passes, including both Wi-Fi paths
+removed together while ROS continues over Rajant. A literal manual USB plug
+extraction, control-PC reboot/two-PC cold power cycle and a second physical
+robot remain unavailable.
+
+The smartphone USB interface and the OMR Router guest both acquire DHCP and
+recover automatically. Independent povo mobile egress was confirmed with
+198.51.100.20 and, on a later lease, 198.51.100.21; university egress was
+203.0.113.10. TCP 29991 and TCP 65281 timed out and five UDP 57005 probes
+produced zero packets on the control university interface even though the
+three exact UPnP mappings were accepted. The control university interface also
+has no global IPv6. Consequently povo-only ROS and four simultaneous native
+paths are UNSUPPORTED in this topology. A university administrator must make
+those three exact ports reachable, or provide an equivalent public/routed
+endpoint. The implementation does not work around this with a relay, VPS,
+Tailscale or a broad public port range.
+
+3. Reliable class ordering
+
+Strict WAN classes require the matched private Zenoh SDK guard v25 at both
+ends. Declare/Interest state stays on the reliable control class. Explicit data
+classes have independent sequence/defragmentation state, complete unscoped key
+expressions and remote-peer request/final correlation. ACL state consumes only
+undeclarations corresponding to declarations it denied. A peer with an older
+class guard is rejected by multipath_config_check. This is an intentional
+private SDK patch against pinned Zenoh 1.10.1 and must be rebased and
+revalidated for another Zenoh release. It changes private link behavior but not
+the Zenoh wire encoding.
+
+Guard v25 also handles the directly connected Router's reserved context 0
+during LinkState convergence. It can retry configured WAN endpoints in the
+existing session and detects one-for-one remote client replacement from the
+complete TCP/UDP locator generation. A class recovery trigger rebuilds the
+owning WAN peer transport as one native Zenoh unit; sibling classes on that
+peer may be briefly affected. Three live injections showed at most a 0.051 s sampled
+class-link inventory gap. A 75-second ROS stream showed a 0.319 s maximum
+message interval and a 0.050 s final tail gap. Router and ROS process IDs were
+preserved, but zero-interruption recovery is not claimed.
+
+The endpoint retry is process-global and skips exact locators that are already
+connected. Before this correction, a 15-second recovery loop could leave
+several infinite connector jobs and fill the 16-link limit with duplicate
+state-class links. The corrected Router held exactly the four expected class
+links on both PCs for 47.266 seconds. This measurement establishes bounded
+connector ownership, not a guarantee that every future network outage is
+zero-loss.
+
+4. Reliable and Best Effort semantics
+
+MPTCP is a reliable byte stream. A true Best Effort ROS class therefore uses an
+MPQUIC/UDP lane in the demonstrated profile. The validator rejects MPTCP Best
+Effort unless the operator explicitly accepts reliable-WAN compatibility. ROS
+entity QoS is not silently changed.
+
+5. Performance scope
+
+The current run proves functional class separation and payload on three
+physical paths; it is not a complete benchmark. Native MPTCP verified
+16,777,216 bytes and all three captures contained DSS payload. The original
+50 ms/1024-packet MQVPN reorder window lost fragmented sensor samples and a
+repeated subscriber received zero samples. A bounded 500 ms/8192-packet window
+then delivered 48/50 50-KiB samples and two sequential subscribers received
+15,498,295 and 15,398,306 serialized bytes while one 100-KiB/30-Hz publisher
+continued. New captures contained 723,230, 923,958 and 4,586,903 outer bytes on
+Wi-Fi 1, Wi-Fi 2 and Rajant. The larger window can add up to its configured
+wait when a gap occurs and consumes a bounded larger packet buffer. No maximum
+capacity or maximum-latency guarantee is claimed. An earlier standalone
+sustained large-block MPTCP stress stream was unstable.
+
+Virtual priority OFF/ON completed 20/20 Actions in both cases. A precursor with
+continuous Reliable low-class load reached only 70% Action success. Priority
+and CAKE influence queuing; they do not guarantee delivery or maximum latency.
+
+6. Applications
+
+Generic live Topic, Service and full Action behavior is physically verified on
+each of the three direct paths. A late-joining Transient Local client failed
+after path isolation even though live communication passed; pre-fault history
+survival is unresolved. Local MoveIt 2 planning passed. Nav2 NavigateToPose, NavigateThroughPoses and
+FollowWaypoints with OperaSim-PhysX were not run because the current physical
+peer was not confirmed to be a simulator. No movement command was sent. ZX200,
+original Nav2 20 ms timeout comparison and multi-camera physical load remain
+NOT_RUN.
+
+7. Visualization
+
+The heatmap is optional and measures ROS serialized goodput and interface
+throughput separately. It does not infer radio capacity or per-path ROS goodput
+when attribution is unavailable. Position and network observations have expiry
+checks. The live OperaSimVR test used one generic robot; multiple physical
+robots were unavailable.
+
+8. Status vocabulary
+
+Process alive, physical candidate fresh, VPN connected, class link present, ROS
+payload delivered and Action request/reply successful are separate states. OMR
+may report DEGRADED when native path validation or ROS delivery is UNMEASURED;
+this is not converted to CONNECTED from historical journal data. Every report
+uses PASS, FAIL, PARTIAL, SKIP, NOT_RUN or UNSUPPORTED.
+
+9. Deployment and credentials
+
+Initial OMR provisioning, certificates and root delegation are administrative
+steps. Real private keys, PSKs and workstation passwords are runtime state and
+must not be committed. The repository contains example schemas only. Existing
+legacy services remain for rollback and can appear in systemd as inactive or
+failed; they are not part of the final user Router path.
+
+10. Native status interpretation
+
+MQVPN may retain an old client record until its idle timeout. A client count is
+therefore interpreted with connection age, path freshness and payload evidence.
+The native active_paths counter is configuration/session state and is not used
+alone as a physical-liveliness signal. Fresh mutually authenticated
+selected_paths are the physical path observation. A four-interface Cartesian
+probe caused short path flapping with the former endpoint lease. Static
+bootstraps can now be bound to an enrolled interface and an authenticated path
+and endpoint have a 30-second lease. Local carrier loss is still removed from
+selection immediately. The final reachable set is the three direct paths; the
+fourth enrolled routed path remains unavailable because external packets do
+not reach the university-side host.

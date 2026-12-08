@@ -1,0 +1,65 @@
+schema_version: 2
+mode: tcp_single
+logical_domain: 987
+sites:
+  site_a:
+    ros_domain: 191
+    local_socket: /tmp/multipath-site-a/zenoh.sock
+    wan_address: 127.0.0.2
+  site_b:
+    ros_domain: 192
+    local_socket: /tmp/multipath-site-b/zenoh.sock
+    wan_address: 127.0.0.3
+classes:
+  commands:
+    priority: 1
+    reliability: reliable
+    port: 27447
+    dscp: 46
+    express: true
+  sensors:
+    priority: 2
+    reliability: best_effort
+    port: 27448
+    dscp: 34
+    maximum_frequency_hz: 30
+  events:
+    priority: 5
+    reliability: reliable
+    port: 27449
+    dscp: 18
+  bulk:
+    priority: 7
+    reliability: best_effort
+    port: 27450
+    dscp: 8
+    maximum_frequency_hz: 5
+rules:
+- kind: topic
+  name: /multipath_test/best_effort
+  class: sensors
+  from: site_a
+  to: site_b
+- kind: topic
+  name: /multipath_test/latched
+  class: events
+  from: site_a
+  to: site_b
+- kind: service
+  name: /multipath_test/add
+  class: commands
+  from: site_b
+  to: site_a
+- kind: action
+  name: /multipath_test/fibonacci
+  class: commands
+  from: site_b
+  to: site_a
+- kind: topic
+  name: /chatter
+  class: events
+  from: site_a
+  to: site_b
+
+network:
+  class_isolation: strict

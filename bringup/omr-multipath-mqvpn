@@ -1,0 +1,121 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Extend the installed OMR MQVPN UCI generator and procd integration.
+# The original /etc/init.d/mqvpn remains the rollback service.
+
+. /etc/init.d/mqvpn
+
+START=91
+STOP=9
+USE_PROCD=1
+CONF=/var/run/multipath-mqvpn.conf
+
+# OMR's Default VPN reconciler owns /etc/config/mqvpn and can disable it
+# while Shadowsocks is selected. Mixed MPTCP/MPQUIC therefore uses an owned
+# UCI package, with the installed generator unchanged. Map its internal
+# reloads too (including repeated reorder sections), inside this service only.
+config_load() {
+    local package="$1"
+    [ "$package" != mqvpn ] || package=multipath_mqvpn
+    uci_load "$package"
+}
+
+start_service() {
+    local enabled binary ca_file endpoints dscp_priority udp_gso insecure server_name
+    local control_port control_addr control_listen
+    config_load mqvpn
+    config_get_bool enabled settings enable 0
+    [ "$enabled" = 1 ] || return 0
+    config_get binary multipath_extension binary '/usr/libexec/rmw-multipath/mqvpn-launch'
+    config_get ca_file multipath_extension ca_file '/etc/multipath/mqvpn-ca.pem'
+    config_get endpoints multipath_extension path_endpoints_file '/etc/multipath/mqvpn-paths.json'
+    config_get_bool dscp_priority multipath_extension dscp_priority 1
+    config_get_bool udp_gso multipath_extension udp_gso 0
+    config_get insecure server insecure 'missing'
+    config_get server_name server server_name ''
+    config_get control_port control control_port '9091'
+    config_get control_addr control control_addr '127.0.0.1'
+    # No dynamic executable or credential path is taken from an HTTP request.
+    case "$binary" in /usr/libexec/rmw-multipath/mqvpn-launch) ;; *) return 1 ;; esac
+    case "$ca_file" in /etc/multipath/mqvpn-ca.pem) ;; *) return 1 ;; esac
+    case "$endpoints" in /etc/multipath/mqvpn-paths.json) ;; *) return 1 ;; esac
+    [ -x "$binary" ] && [ -r "$ca_file" ] && [ -r "$endpoints" ] || return 1
+    [ "$insecure" = 0 ] && [ -n "$server_name" ] || {
+        logger -t multipath-mqvpn 'verified TLS and ServerName are required'; return 1;
+    }
+    [ "$dscp_priority:$udp_gso" != 1:1 ] || {
+        logger -t multipath-mqvpn 'DscpPriority requires UdpGso=false'; return 1;
+    }
+    # The native 0.19.2 control socket uses a single Listen key.  Keep it on
+    # loopback: it exposes transport counters but has no network authentication.
+    [ "$control_addr" = 127.0.0.1 ] || {
+        logger -t multipath-mqvpn 'the control API must listen on 127.0.0.1'; return 1;
+    }
+    case "$control_port" in
+        ''|*[!0-9]*) logger -t multipath-mqvpn 'invalid control API port'; return 1 ;;
+    esac
+    [ "$control_port" -ge 1 ] && [ "$control_port" -le 65535 ] || {
+        logger -t multipath-mqvpn 'invalid control API port'; return 1;
+    }
+    control_listen="$control_addr:$control_port"
+    generate_config || return 1
+    # OMR 0.65's bundled MQVPN fork has extra INI keys and accepts on/off.
+    # The pinned 0.19.2 library accepts strict booleans and ManageRoutes.
+    # Translate only the known dialect differences; never pass NoRoutes
+    # through as an ignored key and accidentally install a default route.
+    local pending="$CONF.normalized"
+    ( umask 077
+      sed -e '/^StatusInterval = /d' -e '/^RouteViaServer = /d' \
+          -e '/^NoRoutes = /d' -e '/^Port = /d' -e '/^Addr = /d' \
+          -e '/^SyncPathLabels = /d' \
+          -e 's/^Enabled = on$/Enabled = true/' \
+          -e 's/^Enabled = off$/Enabled = false/' "$CONF" | \
+          awk -v listen="$control_listen" \
+              '$0 == "[Control]" { print; print "Listen = " listen; next } { print }' \
+              > "$pending"
+    ) || return 1
+    mv "$pending" "$CONF" || return 1
+    {
+        echo '[Interface]'
+        echo 'ManageRoutes = false'
+        echo 'Reconnect = true'
+        echo 'ReconnectInterval = 1'
+        echo '[Advanced]'
+        echo "DscpPriority = $(_bool "$dscp_priority")"
+        echo "UdpGso = $(_bool "$udp_gso")"
+        echo "PathEndpointsFile = $endpoints"
+    } >> "$CONF"
+    {
+        echo '[Hybrid]'
+        echo 'Enabled = true'
+        echo 'Tcp = stream'
+    } >> "$CONF"
+    # WLB stripes one inner Zenoh/QUIC flow over paths with different RTTs.
+    # Enable MQVPN's negotiated, bounded datagram reorder window at this end;
+    # the shared server enables the same feature in its effective config.
+    {
+        echo '[Reorder]'
+        echo 'Enabled = true'
+        echo 'MaxWaitMs = 500'
+        echo 'CapPackets = 8192'
+    } >> "$CONF"
+    chmod 0600 "$CONF"
+    procd_open_instance 'shared'
+    procd_set_param command "$binary" --config "$CONF"
+    procd_set_param env "SSL_CERT_FILE=$ca_file"
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_set_param file /etc/config/multipath_mqvpn "$ca_file" "$endpoints"
+    procd_close_instance
+}
+
+reload_service() {
+    # A path-only change uses native netlink/re-add through the manager.
+    # Protocol/credential changes may require an explicit procd restart.
+    restart
+}
+
+service_triggers() {
+    procd_add_reload_trigger 'multipath_mqvpn'
+}

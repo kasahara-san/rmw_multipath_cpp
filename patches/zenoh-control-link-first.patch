@@ -1,0 +1,31 @@
+--- a/zenoh/src/net/runtime/orchestrator.rs
++++ b/zenoh/src/net/runtime/orchestrator.rs
+@@ -938,6 +938,28 @@
+                     self.get_global_connect_timeout(),
+                     self.get_connect_retry_config(&peer)
+                 );
++                // Open the ordered control link before the other class
++                // links. Otherwise initial OAM/declarations can switch TCP
++                // streams while their sequence/mapping state is arriving.
++                // Use the same gate during native reconnection, not only
++                // during first Session creation. Local Unix links are exempt.
++                let guarded = std::env::var("RMW_MULTIPATH_STRICT_LINKS").is_ok_and(|v| v == "1");
++                let network_endpoint = matches!(peer.protocol().as_str(), "tcp" | "udp");
++                let control_endpoint = peer.protocol().as_str() == "tcp" && peer.metadata()
++                    .get(Metadata::PRIORITIES).and_then(|p| PriorityRange::from_str(p).ok())
++                    .is_some_and(|p| p.contains(&zenoh_protocol::core::Priority::Control));
++                if guarded && network_endpoint && !control_endpoint {
++                    let ready = self.manager().get_transports_unicast().await.iter().any(|transport| {
++                        transport.get_links().unwrap_or_default().iter().any(|link| {
++                            link.dst.protocol().as_str() == "tcp" && link.priorities.as_ref()
++                                .is_some_and(|p| p.contains(&zenoh_protocol::core::Priority::Control))
++                        })
++                    });
++                    if !ready {
++                        tasks.push(wait_next_peer_retry(peer, period, Duration::from_millis(100), cancellation_token.clone()));
++                        continue;
++                    }
++                }
+                 let result = self
+                     .manager()
+                     .open_transport_unicast(peer.clone())

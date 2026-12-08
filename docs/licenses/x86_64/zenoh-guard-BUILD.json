@@ -1,0 +1,59 @@
+{
+  "pins": {
+    "zenoh-strict": {
+      "url": "https://github.com/eclipse-zenoh/zenoh.git",
+      "commit": "1211779c3647f5a96713dade452c546a07823580"
+    },
+    "zenoh-c-strict": {
+      "url": "https://github.com/eclipse-zenoh/zenoh-c.git",
+      "commit": "50303555c7afa636b12d3644c9f9a6e37537c6c3"
+    }
+  },
+  "guard_version": 24,
+  "patches": [
+    "zenoh-priority-guard.patch",
+    "zenoh-session-link-control.patch",
+    "zenoh-dscp-link-reconnect.patch",
+    "zenoh-control-link-first.patch",
+    "zenoh-scout-source-bind.patch",
+    "zenoh-c-guard-version.patch",
+    "zenoh-unresponsive-transport.patch",
+    "zenoh-class-selection.patch"
+  ],
+  "upstream_congestion_fix": {
+    "commit": "4f8409bc0be15c54c6408f15647d4bb033c52da4",
+    "repository": "https://github.com/eclipse-zenoh/zenoh",
+    "files": {
+      "io/zenoh-transport/src/common/pipeline.rs": "e79554069f5dd430092b8df1a06ca5fef9548d965489bc79b57d6210354cc628",
+      "io/zenoh-transport/src/unicast/universal/tx.rs": "d6f6c602304e75b117f3030c535e78abdc0ca3c04a24020bd2f48fc3b740ab01"
+    }
+  },
+  "wire_encoding_changed": false,
+  "private_link_sequence_semantics": true,
+  "compatibility": "Class-selected WAN TCP/UDP peers require this matched SDK and RMW_MULTIPATH_CLASS_LINKS=1 on both ends; protocol Interest/Declare state stays on one reliable control class, classed Push/Request/Response messages carry complete unscoped key expressions, request and interest correlations are keyed by the remote transport peer so reply/final traffic stays on its selected class, every endpoint class owns independent sequence and defragmentation state, ingress ACLs consume undeclarations for declarations they denied, missing default context 0 is recovered only from the directly connected Router face, local data may use that verified direct face while its LinkState tree is incomplete, an unhealthy endpoint class recovers its native WAN peer transport atomically and verifies global class-link restoration, and class metadata falls back to normal selection on local unscoped transports.",
+  "library_sha256": "69607bd1e99291b157aa5488b474e4cdf82c949a621e25335d284b6da079ba4c",
+  "rust": "1.90.0",
+  "architecture": "x86_64",
+  "cargo_lock_sha256": "bf4e71f36d61c7f1dc6a8d32ec38b5709d89b19c93092afe9f59937883211aaa",
+  "source_tree_sha256": "ccec127313bf9f46058ef68711707df9323a21824d32686c1db4d2586accf5a2",
+  "patch_sha256": {
+    "zenoh-priority-guard.patch": "dd080270b0d505f074e0c0ef2e6942b270df19c197053114958fce3b0ff4a8ec",
+    "zenoh-session-link-control.patch": "ff4372ee8aa1dec13c5fad9556cecdc759c4a7d26a51e5a6274f531a0289098b",
+    "zenoh-dscp-link-reconnect.patch": "d9f9b75bdd3a816de79cdce9daa601e8baf540f0f8da46bb7b04e71c696e53d8",
+    "zenoh-control-link-first.patch": "071d7f9864a7022be0f114791e9343e173681576d58f8d04465de288e1f8b35e",
+    "zenoh-scout-source-bind.patch": "841a8a1b12f09129d1ab70be76baebd4de70873d0c848dd29bfaf4417c3c1640",
+    "zenoh-c-guard-version.patch": "9f4e2ee97d696b56775c0b0db2fcf466e9ce6ffcc1a780308dca22c454abc04d",
+    "zenoh-unresponsive-transport.patch": "3c92ba74deb886e7fb84ff503c733920dcedd70d2f27d20995143d7fac97badf",
+    "zenoh-class-selection.patch": "4a5f69be554d130133ec3be6903ba462cc74c8ecb324beacbafdf655c3abe139"
+  },
+  "header_sha256": {
+    "zenoh.h": "ff31f4b41ebde52883f26e33f8e62f411abb068a298c69e3a300ed408c7dc0de",
+    "zenoh_commons.h": "3f2b231caf6e7005f2b3b8c8c858de02988707f54a25cede780e9f60fe1a7ee9",
+    "zenoh_concrete.h": "c54235401349cc2aba8ebf283478cdcf2b77e82cdb3783ff94588a7ac58ea1d2",
+    "zenoh_configure.h": "ca4361a433fc291e5b5b53d479d0d1c2b475812989dacecb565e4f55af2bcc8d",
+    "zenoh_constants.h": "596211e27a6d4920014e74f2c4a3cadd364983a1d1eda9e1af4dea1a84e6325c",
+    "zenoh_macros.h": "b8bcc4c27c5e62033d7ee07162e832af4df3c1edff3fc7e329565b45800656ee",
+    "zenoh_memory.h": "8acbe064672f86e2e203d6c22890bfb27a6a3266f878cce72190d7ae94b08c79",
+    "zenoh_opaque.h": "c1f79b2352188122de7fe086c3d6700795b0405a8a16b401640136bf7593bc6f"
+  }
+}

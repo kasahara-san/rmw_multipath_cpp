@@ -1,0 +1,80 @@
+HISTORICAL V2 NOTE — not the schema-v3 runtime. See REVIEW_BUNDLE.txt.
+
+共通スケジューラ・輻輳制御 / 2026-12-01 再開中の追加実装
+
+対象は新しい shared OMR backend。日常運用の旧LegacyAdapterはまだ切替前。
+以下の実測は独立した試験用ROSグラフで実施。IC120/Nav2回帰と混雑時QoS比較は別項目。
+
+設定は既存YAMLの network.protocols を利用する。
+  network:
+    protocols:
+      mptcp: {scheduler: default, congestion_control: cubic}
+      mpquic: {scheduler: minrtt, congestion_control: bbr2}
+クラス内のscheduler/transport_congestion_controlはこのdriverでは拒否する。
+MPTCPのdefaultを厳密なMinRTTとは記載しない。現在の比較用runtimeは元のwlb/bbr2へ
+復元している。上記minrttは新しい設定で選べる方式であり、runtime変更済みという意味ではない。
+
+実装:
+- control/multipath/protocol_control.py: ClientProtocols/ServerProtocols。
+  既設の物理NICにbindしたHTTPS/mTLSを再利用する。証明書のPeerIDとroot profileのwriterを
+  照合する。要求はselectorとrevisionだけで、実行ファイル、unit名、sysctl名、秘密情報を
+  通常ユーザーの要求から受け取らない。
+- peer_discovery.py: /v1/protocols/capabilities と /v1/protocols/apply を任意で追加。
+  root profileで有効化しない通常のDiscoveryはprobeだけ。nonce・証明書・受信NICを確認。
+- bringup/omr-protocols: 既設のOMR UCI generator/procdを利用する。
+  root委譲したmultipath_mqvpnだけを変更し、既設/etc/config/mqvpnは比較用に保持。
+  MPTCPはOMR guestのkernel selector、serverは承認済みcontainerのnetnsだけを変更する。
+- server MQVPN launcher: root-private base INIへselectorだけを重ね、root RuntimeDirectoryに
+  effective INIを作る。PSK/TLS秘密鍵をGUI、RPC、Git、コマンド引数へ出さない。
+- omr-class-proxies: 共通kernel selector変更時には対応するMPTCP proxyのsocketを作り直す。
+  既存socketが旧CCを保持する可能性があるため、sysctl表示だけで適用済みとは判断しない。
+
+Capabilities:
+実client/serverの共通部分だけを返す。MQVPNは実binaryの--help、MPTCPは実kernelを読む。
+今回の両端共通MPTCP schedulerはdefault、CCはcubic/reno。OMRだけにあるbbrは表示しない。
+VM kernelにはavailable_schedulers sysctlがないため、実際に選ばれているdefaultだけを
+既知の候補とする。別kernelの選択肢を転記しない。
+MQVPNはminrtt/wlb/wlb_udp_pin/backup_fec、CCはbbr/bbr2/cubic/noneをbinaryが広告した。
+能力を読めない時はUNKNOWN/空の候補とし、設定値を無条件に受理しない。
+
+復旧:
+両端の変更前selectorをroot-private journalへ保存する。serverはrevision比較で古い設定を
+拒否する。clientのlocal applyも期待する旧selectorをOMRのlock内で比較する。
+途中失敗時は両端へ旧selectorを再適用し、readbackする。別のcommitを検出したrollbackは
+上書きせず明示失敗。プロセス中断時のAPPLYINGも次回の制御時に復元を試みる。
+状態表示はRESTORED/ROLLBACK_FAILEDとROS deliveryを区別する。
+
+Protocol変更時には共有MQVPNまたはMPTCP proxyを再起動する場合がある。
+再接続後に古いZenohの内側TCP/UDPが残ることを実測したため、native process/TUN generationと
+root設定transactionのgenerationを通知し、その時だけWAN Gatewayを更新する。
+Local Relay、ROSノード、Nav2、ros_tcp_endpointは制御対象にしない。
+物理経路の増減だけではgenerationを変更しない。無瞬断・無損失は保証しない。
+
+初回配備（既存root enrollmentを前提とする）:
+server:
+  sudo python3 bringup/install-protocol-control.py --peer-profile /etc/multipath/peer-network.json --shared-server-profile /etc/multipath/shared-server.json
+client:
+  sudo python3 bringup/install-protocol-control.py --peer-profile /etc/multipath/peer-network.json --backend-profile ROOT_SHARED_PROFILE --backend-package ROOT_INSTALLED_PACKAGE --backend-unit ROOT_BACKEND_UNIT.service
+これは管理者の初回操作。日常のROSノード起動時に実行するコマンドではない。
+今回のclientはproductionを置換せず、multipath-shared-test.serviceへ配備した。
+配備前のrootファイルは/var/lib/multipath-protocol-install/とOMR/root/rmw-multipath-backup/へ保存。
+
+検証:
+- tests/test_protocol_control.py: 不正selector、未対応方式、両端の候補intersection、writer認証、
+  古いrevision、途中失敗後の両端復元、中断journal復元、変更なしで非再起動、競合rollback拒否。
+- evidence/shared-common-protocols-live-v1: FAIL。設定変更自体は反映したが、直後のService timeout。
+- v2: FAIL。class再接続だけでは全linkが戻らなかった。FAILを保持し、timeoutを延長して隠さない。
+- v3: PASS。MPTCP default/reno、MQVPN minrtt/cubicへ両端で変更。
+  MPTCPの両端established TCP socketでrenoを取得。MQVPN native controlの実clientにminrtt。
+  同じordinary manager/serverを維持してService、Action Goal/Feedback/Result/Cancel/Status、
+  Best Effort、Transient Local、WAN遮断を再試験。最後に元のselectorへ両端とも復元。
+  MQVPN CCは受理されたnative構成と実ROS通信を確認したもの。CC別性能を測った試験ではない。
+- v4/v5もPASS。v5は共通設定を宣言したMPTCP/MPQUIC policyだけにserver通知を限定。
+  比較用Direct等の無関係なWAN Gatewayを再起動しない。単体76PASS。
+
+残り:
+production標準configへの換装、相手とのport予約・競合処理、GUIの実画面回帰、
+shared backendでのIC120/Nav2/heatmap、混雑下双方向QoS、実再起動の回帰はまだ別途必要。
+
+追加回帰: shared-primary-final-common はPASS。主経路guest断/復帰時にnative VPN/proxyと
+Local/WAN Routerの4 PIDを保持した。protocol変更時以外の不要なrestartがないことを確認。

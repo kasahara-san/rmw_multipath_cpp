@@ -1,0 +1,23 @@
+--- a/zenoh/src/net/runtime/orchestrator.rs
++++ b/zenoh/src/net/runtime/orchestrator.rs
+@@ -752,9 +752,17 @@
+     ///
+     /// [^mcast-if]: [`Socket::set_multicast_if_v4`], [`Socket::set_multicast_if_v6`].
+     pub(crate) fn bind_ucast_port(iface: IpAddr, multicast_ttl: u32) -> ZResult<ScoutSocket> {
+-        let bind_addr = match iface {
+-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
++        // A multicast interface selection does not select the source of a
++        // unicast HELLO reply. Opt in only for the physical pre-VPN scout
++        // helpers, which run one responder per NIC with source policy routes.
++        // Ordinary Zenoh sessions retain the upstream wildcard behaviour.
++        let bind_addr = if std::env::var("RMW_MULTIPATH_SCOUT_SOURCE_BIND").is_ok_and(|v| v == "1") {
++            SocketAddr::new(iface, 0)
++        } else {
++            match iface {
++                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
++                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
++            }
+         };
+         let socket = match Socket::new(Domain::for_address(bind_addr), Type::DGRAM, None) {
+             Ok(socket) => socket,

@@ -1,0 +1,227 @@
+rmw_multipath_cpp MPTCP / MPQUIC 定量評価報告
+実施日: 2026-12-07 JST
+基準: 2026-12-07 16:18時点 CURRENT_IMPLEMENTATION_SPECIFICATION_20261207.txt
+生データ: evidence/performance-evaluation-20261207/
+総合判定: PARTIAL（16条件中 PASS 8、PARTIAL 6、FAIL 2）
+
+1. 結論
+
+同一の20 Mbps ROS 2 Reliable負荷に対し、3経路MPTCPと3経路MPQUICは、
+正常、Wi-Fi 1の10 Mbps制限、Wi-Fi 1の片方向100 ms遅延＋20 msジッタ
+＋20%損失、Wi-Fi 1の12秒遮断の全条件で19.93～19.97 Mbpsを受信した。
+全条件でServiceは10/10、Actionは20/20成功し、受信欠落は期待50 Hzに対し
+0.1～0.3%だった。Wi-Fi 1遮断中にも1秒単位のGoodput低下はなかった。
+
+Single-path QUICは正常6.028 Mbps、Direct TCPは正常0.390 Mbpsであり、今回の
+20 Mbps負荷を収容できなかった。100 ms＋20%損失条件では両方式とも
+0.013 Mbpsとなり、Service/Actionも成功しなかった。Wi-Fi 1遮断後、Direct
+TCPは復旧後最初の1秒bucketで受信を再開したが、Single-path QUICは復旧後
+少なくとも15秒の観測中にTopic受信を再開しなかった。
+
+今回の正常系Goodputにおける改善率は、MPTCPがDirect TCP比+5021.4%、MPQUIC
+がSingle-path QUIC比+231.3%だった。遮断区間を含む試験全体では、MPTCPが
+Direct TCP比+205.0%、MPQUICがSingle-path QUIC比+985.3%だった。最大通信
+空白は、MPTCPがDirect TCP比99.46%、MPQUICがSingle-path QUIC比99.69%
+短かった。
+
+この改善率には、プロトコル差、物理経路数の差、当日のWi-Fi品質、OMRの
+経路選択、1回試行のばらつきが含まれる。特にDirect TCP正常値が帯域制限時
+より低いため、これを一般的なプロトコル性能差や回線容量とは扱わない。
+
+2. 実験構成
+
+- PC: x86_64 Ubuntu 22.04 / ROS 2 Humble 2台
+- RMW: rmw_multipath_cpp / Zenoh Class Guard v25
+- Multipath: OpenMPTCProuter 0.65、MQVPN/XQUIC
+- 経路: Wi-Fiルータ1、Wi-Fiルータ2、Rajant Cardinal
+- povo: 大学側外部着信制限のため対象外
+- Scheduler / CC / reorder: 現行値を維持
+  - MPTCP default / cubic
+  - MPQUIC wlb / bbr2
+  - Reorder 500 ms / 8192 packets
+- ROS負荷: std_msgs/String 50,000 bytes × 50 Hz、Reliable、目標20 Mbps
+- RPC: AddTwoInts Service、Fibonacci Action（Goal、Feedback、Result、Cancel）
+- RPC周期: 2秒、共通timeout 10秒
+- 各条件: nominal 20秒。RPC timeoutにより単一経路試験は最大35秒へ延長
+- 遅延計測: 同一PC monotonic clockによる応答時間。PC間片方向遅延は未算出
+- 操作対象: 建機側PCのegressのみ。100 msは片方向付与値
+- 機械への移動指令: なし。汎用Actionのみ
+
+方式A Direct TCPは評価用の隔離Zenoh Router 2台をWi-Fi 1のTCP endpointで
+直結した。方式B Single-path QUICは現行MQVPN/XQUICを維持し、Wi-Fi 2と
+Rajantの建機側egressへ100% lossを付け、Wi-Fi 1だけがデータを運べる状態に
+した。方式C/Dは既存OMRの3経路を使用した。評価用TopicとActionの通信class
+だけをMPTCPまたはMPQUICへ割り当て、方式切替の間にRouterを意図的に再起動
+した。各障害区間中にRouter再起動は要求していない。
+
+3. 負荷条件
+
+normal:
+  意図的な品質低下なし。
+
+congestion:
+  Wi-Fi 1の建機側egressをnetem rate 10 mbitへ制限。ROS送信目標20 Mbpsと
+  制限値を別々に記録した。
+
+degraded:
+  Wi-Fi 1の建機側egressへdelay 100 ms、jitter 20 ms normal distribution、
+  loss 20%を同時付与した。反対方向には付与していない。
+
+outage:
+  試験開始8秒後から12秒間、Wi-Fi 1の建機側egressへloss 100%を付与した。
+  20秒時点で解除した。Single-path QUICではWi-Fi 2とRajantも実験全体を通じ
+  loss 100%にしており、自動切替を許していない。
+
+40 Mbpsは実施していない。20 Mbpsで単一経路方式が既に飽和・timeoutを示し、
+1時間制限内で障害4条件と復元確認を優先したためである。
+
+4. 全結果
+
+Mode         Condition   判定     Goodput  Delivery  Action   Service  Max gap
+                                    Mbps       %        %        %        ms
+Direct TCP   normal      PARTIAL    0.390      2.0      0.0    100.0    1748.5
+Direct TCP   congestion  PARTIAL    6.465     32.3    100.0    100.0     394.2
+Direct TCP   degraded    FAIL       0.013      0.1      0.0      0.0   24031.2
+Direct TCP   outage      PARTIAL    6.545     32.7     87.5     75.0   12966.0
+Single QUIC  normal      PARTIAL    6.028     30.1     50.0     50.0    8323.9
+Single QUIC  congestion  PARTIAL    6.625     33.1      0.0    100.0    6697.8
+Single QUIC  degraded    FAIL       0.013      0.1      0.0      0.0   13030.3
+Single QUIC  outage      PARTIAL    1.838      9.2     25.0     50.0   27038.4
+MPTCP        normal      PASS      19.969     99.9    100.0    100.0     273.2
+MPTCP        congestion  PASS      19.930     99.7    100.0    100.0     302.5
+MPTCP        degraded    PASS      19.972     99.9    100.0    100.0      60.7
+MPTCP        outage      PASS      19.964     99.8    100.0    100.0      69.4
+MPQUIC       normal      PASS      19.969     99.9    100.0    100.0      73.0
+MPQUIC       congestion  PASS      19.949     99.8    100.0    100.0      73.8
+MPQUIC       degraded    PASS      19.966     99.9    100.0    100.0      69.9
+MPQUIC       outage      PASS      19.944     99.7    100.0    100.0      84.0
+
+Deliveryはreceived_messages / (50 Hz × 実測client時間)である。旧のsequence
+span内成功率は末尾の無受信区間を数えないため、比較表には使用していない。
+Max gapはmessage間隔と末尾無受信時間の保守的な下限の大きい方である。
+
+正常系の中央値:
+
+- MPTCP: Goal受理6.184 ms、Cancel 7.429 ms
+- MPQUIC: Goal受理13.319 ms、Cancel 13.940 ms
+- Single QUIC: Goal受理2662.704 ms、Cancel成功sampleなし
+- Direct TCP: Goal/Cancel成功sampleなし
+
+Single-path QUIC normalのAction成功率は2/4、Service成功率は1/2だった。
+Direct TCP normalはService 1/1のみ成功し、Actionは0/2だった。MPTCPと
+MPQUICは各条件でService 10/10、Action 20/20だった。
+
+5. 物理経路の使用
+
+今回のmatrixに保存したNIC byteは、そのNIC全体の値であり、peer discovery
+等も含むため、ROSまたは特定protocolへ厳密には帰属しない。normalの建機側
+送信増分は次の通りだった。
+
+             Wi-Fi 1      Wi-Fi 2      Rajant
+MPTCP        10.179 MB     0.300 MB     44.647 MB
+MPQUIC        0.371 MB     0.529 MB     55.016 MB
+
+3経路のprotocol payload証明には、今回と同じ2026-12-07の既存captureを再利用
+した。MPTCPの16 MiB verified transferではDSS payloadがWi-Fi 1 1,411,080、
+Wi-Fi 2 1,733,332、Rajant 38,935,080 bytesだった。MPQUICの100 KiB/30 Hz
+captureではouter UDPがWi-Fi 1 723,230、Wi-Fi 2 923,958、Rajant 4,586,903
+bytesだった。protocolと負荷が違うため、MPTCPとMPQUICの合計byteは直接比較
+しない。
+
+6. CPUとメモリ
+
+正常条件における両PC合計のsampled process CPU（一つのCPU coreを100%とする）
+とpeak RSSは次の通りだった。
+
+- Direct TCP: 29.78%、686.70 MiB
+- Single QUIC: 37.63%、587.02 MiB
+- MPTCP: 84.64%、582.31 MiB
+- MPQUIC: 93.51%、571.45 MiB
+
+対象はRouter、OMR/MQVPN/Shadowsocks、試験nodeである。idle baselineを差し引いて
+いない。Direct TCPはproduction stackを残したまま隔離評価Routerを追加したため、
+特にRSSの方式間比較にはbiasがあり、資源比較の判定はPARTIALとする。
+
+7. 負荷付与CLI
+
+実装: bringup/network-impair.py
+path alias: examples/performance-evaluation-paths.json
+
+このCLIは、/run/multipath-peer-network/status.jsonの相互認証済み物理IDから
+NICを解決する。CLIへNIC名を渡すことはできない。default route、routed ingress、
+未認証NIC、custom CAKE/classful qdiscを拒否する。変更前qdiscを記録し、解除後に
+元のroot qdisc kindを検証する。異なる設定を複数経路へappendできる。
+
+使用例:
+
+  sudo python3 bringup/network-impair.py \
+    --config examples/performance-evaluation-paths.json list
+
+  sudo python3 bringup/network-impair.py \
+    --config examples/performance-evaluation-paths.json \
+    apply --path wifi1 --rate-mbit 10
+
+  sudo python3 bringup/network-impair.py \
+    --config examples/performance-evaluation-paths.json \
+    apply --path wifi2 --path rajant --loss-percent 100
+
+  sudo python3 bringup/network-impair.py \
+    --config examples/performance-evaluation-paths.json \
+    apply --path wifi1 --delay-ms 100 --jitter-ms 20 \
+    --loss-percent 20 --append
+
+  sudo python3 bringup/network-impair.py \
+    --config examples/performance-evaluation-paths.json status
+
+  sudo python3 bringup/network-impair.py \
+    --config examples/performance-evaluation-paths.json restore
+
+8. 再現方法と成果物
+
+全matrix（sudo passwordはgetpass入力、sourceへ保存しない）:
+
+  cd /home/common/com_env/rmw_multipath
+  python3 tests/run_performance_evaluation.py --seconds 20
+
+中断後の再開:
+
+  python3 tests/run_performance_evaluation.py --seconds 20 --resume
+
+CSV/JSON/graph再生成:
+
+  python3 tests/summarize_performance_evaluation.py
+
+主な保存先:
+
+- summary.json: 判定、全数値、改善率
+- summary.csv: 比較表
+- goodput-timeseries.csv: 1秒Goodput
+- nic-bytes.csv: 各PC・物理NICのbyte増分
+- path-metrics.csv: 経路別RTT、ICMP loss、物理NIC throughput（ROS通信への帰属ではない）
+- verified-multipath-bytes.csv: 再利用したprotocol別path byte
+- raw/<mode>/<condition>/: client/server JSON、log、試験report
+- configs/: 実験用Router/RMW設定
+- figures/01～08: 要求された比較graph
+
+9. 制約と未実施
+
+- 各条件1回。統計的な反復試験と信頼区間はNOT_RUN。
+- 40 Mbps条件はNOT_RUN。
+- MPTCP/MPQUICを単一経路にした補助比較はNOT_RUN。Single-path QUICのみ実施。
+- povoは大学側外部着信制限によりUNSUPPORTEDで、今回の対象外。
+- OperaSim-PhysX/Nav2は使用せず、汎用ROS test nodeを使用した。
+- IC120実機やシミュレータへの移動Goalは送っていない。
+- PC間時刻同期を前提とする片方向message latencyはNOT_RUN。
+- NIC byteから回線別ROS Goodputを推定していない。
+- Single-path QUICは現行MQVPN/XQUICの2経路をnetemで遮断して1経路化した。
+  scheduler設定そのものはwlbのまま維持した。
+- Direct TCPのnormalと10 Mbps shapingの大小が逆転した。fq_codelからnetem rate
+  への変更によるpacing/queue挙動、無線変動、1試行の影響を分離できていない。
+  この異常を削除せず、そのまま報告している。
+
+10. 復元
+
+全試験終了時に建機側3NICのnetem stateを解除した。評価用systemd drop-inを
+両PCから削除し、通常のletnote-v3 control/robot設定でRouterを再起動した。
+実験用Direct RouterとROS nodeは終了した。現行のMPTCP/MPQUIC scheduler、CC、
+MQVPN Reorder Buffer、OMR構成は変更していない。

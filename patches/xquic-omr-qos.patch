@@ -1,0 +1,550 @@
+diff --git a/include/xquic/xquic.h b/include/xquic/xquic.h
+index abeb3dc..6b01c4e 100644
+--- a/include/xquic/xquic.h
++++ b/include/xquic/xquic.h
+@@ -788,6 +788,11 @@ typedef struct xqc_transport_callbacks_s {
+      */
+     xqc_cert_verify_failed_notify_pt cert_verify_failed_notify;
+ 
++    /* Optional local notification immediately before a single-packet send.
++     * Applications using it must disable mmsg/GSO until batches carry QoS. */
++    void (*packet_qos_notify)(uint64_t path_id, uint8_t dscp,
++        void *conn_user_data);
++
+ } xqc_transport_callbacks_t;
+ 
+ 
+@@ -1173,6 +1178,11 @@ XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_interop_sche
+ XQC_EXPORT_PUBLIC_API
+ void xqc_conn_set_dgram_flow_hash(xqc_connection_t *conn, uint32_t flow_hash);
+ 
++/* Local metadata for subsequent DATAGRAM sends; invalid values clear it. */
++XQC_EXPORT_PUBLIC_API
++void xqc_conn_set_dgram_qos(xqc_connection_t *conn, uint8_t urgency,
++    uint8_t dscp);
++
+ /** Field bits for xqc_conn_reapply_settings(). */
+ #define XQC_CONN_REAPPLY_SCHEDULER (1u << 0)
+ 
+diff --git a/include/xquic/xquic_typedef.h b/include/xquic/xquic_typedef.h
+index 2234466..da1120b 100644
+--- a/include/xquic/xquic_typedef.h
++++ b/include/xquic/xquic_typedef.h
+@@ -233,6 +233,9 @@ typedef struct xqc_http_priority_s {
+     uint8_t                 reinject;
+     uint32_t                fec;
+     uint8_t                 fastpath;
++    /* Local packet marking; never serialized as an HTTP priority parameter. */
++    uint8_t                 dscp;
++    uint8_t                 dscp_valid;
+ } xqc_h3_priority_t;
+ 
+ /* ALPN definition */
+diff --git a/src/common/xqc_memory_pool.h b/src/common/xqc_memory_pool.h
+index ef4e2ea..2f165aa 100644
+--- a/src/common/xqc_memory_pool.h
++++ b/src/common/xqc_memory_pool.h
+@@ -189,19 +189,26 @@ xqc_destroy_pool(xqc_memory_pool_t *pool)
+ #endif
+ }
+ 
++#define XQC_ALIGNMENT (16)
++#define xqc_align_ptr(p, a) ((char *) (((uintptr_t)(p) + ((uintptr_t)a - 1)) & ~((uintptr_t)a - 1)))
++
+ static inline void *
+ xqc_palloc_large(xqc_memory_pool_t *pool, size_t size)
+ {
++    if (size > SIZE_MAX - sizeof(xqc_memory_large_t) - XQC_ALIGNMENT + 1) {
++        return NULL;
++    }
++    size_t capacity = size + sizeof(xqc_memory_large_t) + XQC_ALIGNMENT - 1;
+ #ifdef XQC_PROTECT_POOL_MEM
+     xqc_memory_large_t *p;
+     if (pool->protect_block) {
+-        p = xqc_mempool_malloc_protected(size + sizeof(xqc_memory_large_t), pool->page_size);
++        p = xqc_mempool_malloc_protected(capacity, pool->page_size);
+         
+     } else {
+-        p = xqc_malloc(size + sizeof(xqc_memory_large_t));
++        p = xqc_malloc(capacity);
+     }
+ #else
+-    xqc_memory_large_t *p = xqc_malloc(size + sizeof(xqc_memory_large_t));
++    xqc_memory_large_t *p = xqc_malloc(capacity);
+ #endif
+ 
+     if (p == NULL) {
+@@ -212,11 +219,11 @@ xqc_palloc_large(xqc_memory_pool_t *pool, size_t size)
+     p->next = pool->large;
+     pool->large = p;
+ 
+-    return p->data;
++    /* data[0] precedes tail padding (offset 12 on LP64), so it cannot
++     * satisfy pointer alignment. Keep the original allocation for free. */
++    return xqc_align_ptr(p + 1, XQC_ALIGNMENT);
+ }
+ 
+-#define XQC_ALIGNMENT (16)
+-#define xqc_align_ptr(p, a) ((char *) (((uintptr_t)(p) + ((uintptr_t)a - 1)) & ~((uintptr_t)a - 1)))
+ 
+ static inline void *
+ xqc_palloc_block(xqc_memory_pool_t *pool, size_t size)
+diff --git a/src/http3/xqc_h3_request.c b/src/http3/xqc_h3_request.c
+index 39e89b1..7601802 100644
+--- a/src/http3/xqc_h3_request.c
++++ b/src/http3/xqc_h3_request.c
+@@ -1141,6 +1141,8 @@ xqc_h3_priority_init(xqc_h3_priority_t *prio)
+     prio->reinject = 0;
+     prio->fec = XQC_DEFAULT_SIZE_REQ;
+     prio->fastpath = 0;
++    prio->dscp = 0;
++    prio->dscp_valid = 0;
+ }
+ 
+ size_t
+diff --git a/src/http3/xqc_h3_stream.c b/src/http3/xqc_h3_stream.c
+index 4987db7..f46f3f3 100644
+--- a/src/http3/xqc_h3_stream.c
++++ b/src/http3/xqc_h3_stream.c
+@@ -2562,6 +2562,8 @@ xqc_h3_stream_set_priority(xqc_h3_stream_t *h3s, xqc_h3_priority_t *prio)
+         h3s->priority.reinject = prio->reinject;
+         h3s->priority.fec = prio->fec;
+         h3s->priority.fastpath = prio->fastpath;
++        h3s->priority.dscp = prio->dscp;
++        h3s->priority.dscp_valid = prio->dscp_valid;
+ 
+         if (h3s->stream == NULL) {
+             xqc_log(h3s->log, XQC_LOG_ERROR, "|transport stream was NULL|stream_id:%ui|",
+@@ -2569,7 +2571,13 @@ xqc_h3_stream_set_priority(xqc_h3_stream_t *h3s, xqc_h3_priority_t *prio)
+             return;
+         }
+ 
+-        if (h3s->priority.fastpath) {
++        if (prio->dscp_valid && prio->dscp <= 63 && prio->urgency <= 7) {
++            h3s->stream->qos_valid = 1;
++            h3s->stream->qos_urgency = prio->urgency;
++            h3s->stream->qos_dscp = prio->dscp;
++        }
++
++        if (h3s->priority.fastpath || h3s->stream->qos_valid) {
+             xqc_stream_set_priority(h3s->stream, XQC_STREAM_PRI_HIGH);
+         }
+         xqc_stream_set_multipath_usage(h3s->stream, h3s->priority.schedule,
+diff --git a/src/tls/xqc_tls_ctx.c b/src/tls/xqc_tls_ctx.c
+index 5287fce..78efe84 100644
+--- a/src/tls/xqc_tls_ctx.c
++++ b/src/tls/xqc_tls_ctx.c
+@@ -478,7 +478,9 @@ xqc_tls_ctx_register_alpn(xqc_tls_ctx_t *ctx, const char *alpn, size_t alpn_len)
+         ctx->alpn_list_sz = new_alpn_list_sz;
+ 
+         /* copy alpn_list */
+-        xqc_memcpy(alpn_list_new, ctx->alpn_list, ctx->alpn_list_len);
++        if (ctx->alpn_list_len) {
++            xqc_memcpy(alpn_list_new, ctx->alpn_list, ctx->alpn_list_len);
++        }
+         alpn_list_new[ctx->alpn_list_len] = '\0';
+ 
+         /* replace */
+diff --git a/src/transport/xqc_client.c b/src/transport/xqc_client.c
+index bc7d136..d567a55 100644
+--- a/src/transport/xqc_client.c
++++ b/src/transport/xqc_client.c
+@@ -185,8 +185,14 @@ xqc_client_create_tls(xqc_connection_t *conn, const xqc_conn_ssl_config_t *conn_
+         ret = -XQC_EMALLOC;
+         goto end;
+     }
+-    xqc_memcpy(cfg.session_ticket, conn_ssl_config->session_ticket_data,
+-               conn_ssl_config->session_ticket_len);
++    if (conn_ssl_config->session_ticket_len) {
++        if (!conn_ssl_config->session_ticket_data) {
++            ret = -XQC_EPARAM;
++            goto end;
++        }
++        xqc_memcpy(cfg.session_ticket, conn_ssl_config->session_ticket_data,
++                   conn_ssl_config->session_ticket_len);
++    }
+     cfg.session_ticket_len = conn_ssl_config->session_ticket_len;
+ 
+     /* copy alpn */
+diff --git a/src/transport/xqc_conn.c b/src/transport/xqc_conn.c
+index 4633ee9..526ad56 100644
+--- a/src/transport/xqc_conn.c
++++ b/src/transport/xqc_conn.c
+@@ -3330,6 +3330,11 @@ ssize_t
+ xqc_process_packet_without_pn(xqc_connection_t *conn, xqc_path_ctx_t *path,
+                               xqc_packet_out_t *packet_out)
+ {
++    if (conn->transport_cbs.packet_qos_notify) {
++        conn->transport_cbs.packet_qos_notify(path->path_id,
++            packet_out->po_qos_valid ? packet_out->po_dscp : 48,
++            xqc_conn_get_user_data(conn));
++    }
+     /* directly send to peer */
+     ssize_t sent = xqc_send(conn, path, packet_out->po_buf, packet_out->po_used_size);
+     xqc_log(conn->log, XQC_LOG_INFO, "|<==|conn:%p|size:%ud|sent:%z|pkt_type:%s|", conn,
+@@ -3353,6 +3358,11 @@ xqc_send_packet_with_pn(xqc_connection_t *conn, xqc_path_ctx_t *path,
+     packet_out->po_sent_time = now;
+ 
+     /* send data */
++    if (conn->transport_cbs.packet_qos_notify) {
++        conn->transport_cbs.packet_qos_notify(path->path_id,
++            packet_out->po_qos_valid ? packet_out->po_dscp : 48,
++            xqc_conn_get_user_data(conn));
++    }
+     ssize_t sent = xqc_send(conn, path, conn->enc_pkt, conn->enc_pkt_len);
+     if (sent != conn->enc_pkt_len) {
+         xqc_log(conn->log, XQC_LOG_ERROR,
+@@ -4506,6 +4516,14 @@ xqc_conn_set_dgram_flow_hash(xqc_connection_t *conn, uint32_t flow_hash)
+     conn->next_dgram_flow_hash = flow_hash;
+ }
+ 
++void
++xqc_conn_set_dgram_qos(xqc_connection_t *conn, uint8_t urgency, uint8_t dscp)
++{
++    conn->next_dgram_qos_valid = urgency <= 7 && dscp <= 63;
++    conn->next_dgram_urgency = urgency;
++    conn->next_dgram_dscp = dscp;
++}
++
+ xqc_int_t
+ xqc_conn_reapply_settings(xqc_connection_t *conn, const xqc_conn_settings_t *settings,
+                           uint32_t fields)
+@@ -4726,35 +4744,37 @@ xqc_conn_check_token(xqc_connection_t *conn, const unsigned char *enc_data,
+         pos += sizeof(struct in6_addr);
+ 
+     } else {
+-        struct in_addr *in4 = (struct in_addr *)pos;
++        struct in_addr in4;
+         struct sockaddr_in *sa4 = (struct sockaddr_in *)sa;
+         if (token_len != 9) {
+             xqc_log(conn->log, XQC_LOG_ERROR, "|token_len error|token_len:%ui|",
+                     token_len);
+             return XQC_ERROR;
+         }
++        memcpy(&in4, pos, sizeof(in4));
+         xqc_log(conn->log, XQC_LOG_DEBUG, "|peer_addr:%s|", inet_ntoa(sa4->sin_addr));
+ 
+         if (memcmp(&sa4->sin_addr, pos, sizeof(struct in_addr)) != 0) {
+             xqc_log(conn->log, XQC_LOG_INFO, "|ipv4 not match|token_addr:%s|",
+-                    inet_ntoa(*in4));
++                    inet_ntoa(in4));
+             return XQC_ERROR;
+         }
+         pos += sizeof(struct in_addr);
+     }
+ 
+     /* check token lifetime */
+-    uint32_t *expire = (uint32_t *)pos;
+-    *expire = ntohl(*expire);
++    uint32_t expire;
++    memcpy(&expire, pos, sizeof(expire));
++    expire = ntohl(expire);
+     uint64_t now = xqc_monotonic_timestamp() / 1000000;
+-    if (*expire < now) {
+-        xqc_log(conn->log, XQC_LOG_INFO, "|token_expire|expire:%ud|now:%ui|", *expire,
++    if (expire < now) {
++        xqc_log(conn->log, XQC_LOG_INFO, "|token_expire|expire:%ud|now:%ui|", expire,
+                 now);
+         return XQC_ERROR;
+ 
+-    } else if (*expire - now <= XQC_TOKEN_UPDATE_DELTA) {
++    } else if (expire - now <= XQC_TOKEN_UPDATE_DELTA) {
+         xqc_log(conn->log, XQC_LOG_DEBUG, "|new token|expire:%ud|now:%ui|delta:%ud|",
+-                *expire, now, XQC_TOKEN_UPDATE_DELTA);
++                expire, now, XQC_TOKEN_UPDATE_DELTA);
+         conn->conn_flag |= XQC_CONN_FLAG_UPDATE_NEW_TOKEN;
+     }
+ 
+diff --git a/src/transport/xqc_conn.h b/src/transport/xqc_conn.h
+index d32a92d..8f7a159 100644
+--- a/src/transport/xqc_conn.h
++++ b/src/transport/xqc_conn.h
+@@ -520,6 +520,9 @@ struct xqc_connection_s {
+     uint64_t next_dgram_id;
+     /* WLB scheduler: flow hash hint set by app before datagram_send() */
+     uint32_t next_dgram_flow_hash;
++    uint8_t next_dgram_qos_valid;
++    uint8_t next_dgram_urgency;
++    uint8_t next_dgram_dscp;
+     /* conn_settings.defer_send_flush: "a wakeup has been armed for work this
+      * conn has not been run for yet", so further deferred sends in the same
+      * run skip re-arming. Set in xqc_conn_flush_or_defer,
+diff --git a/src/transport/xqc_packet_out.c b/src/transport/xqc_packet_out.c
+index 0d09484..e422d2c 100644
+--- a/src/transport/xqc_packet_out.c
++++ b/src/transport/xqc_packet_out.c
+@@ -1485,6 +1485,13 @@ xqc_write_datagram_frame_to_packet(xqc_connection_t *conn, xqc_pkt_type_t pkt_ty
+ 
+     /* WLB scheduler: copy flow hash from connection for flow-affinity scheduling */
+     packet_out->po_flow_hash = conn->next_dgram_flow_hash;
++    if (conn->next_dgram_qos_valid) {
++        packet_out->po_qos_valid = 1;
++        packet_out->po_urgency = conn->next_dgram_urgency;
++        packet_out->po_dscp = conn->next_dgram_dscp;
++        xqc_send_queue_move_to_high_pri(&packet_out->po_list,
++                                      conn->conn_send_queue);
++    }
+ 
+     return XQC_OK;
+ }
+diff --git a/src/transport/xqc_packet_out.h b/src/transport/xqc_packet_out.h
+index 65672c2..9c0fc1f 100644
+--- a/src/transport/xqc_packet_out.h
++++ b/src/transport/xqc_packet_out.h
+@@ -117,6 +117,9 @@ typedef struct xqc_packet_out_s {
+     /* WLB scheduler: flow hash for datagram flow-affinity scheduling.
+      * Set by application via xqc_conn_set_dgram_flow_hash() before send. */
+     uint32_t                po_flow_hash;
++    uint8_t                 po_qos_valid;
++    uint8_t                 po_urgency;
++    uint8_t                 po_dscp;
+ 
+     /* Multipath */
+     uint16_t                po_path_flag;
+diff --git a/src/transport/xqc_send_queue.c b/src/transport/xqc_send_queue.c
+index f707669..00e7523 100644
+--- a/src/transport/xqc_send_queue.c
++++ b/src/transport/xqc_send_queue.c
+@@ -172,6 +172,9 @@ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned
+     }
+     
+     if (stream->stream_priority == XQC_STREAM_PRI_HIGH) {
++        packet_out->po_qos_valid = stream->qos_valid;
++        packet_out->po_urgency = stream->qos_urgency;
++        packet_out->po_dscp = stream->qos_dscp;
+         xqc_send_queue_move_to_high_pri(&packet_out->po_list, send_queue);
+     }
+ 
+@@ -357,7 +360,24 @@ xqc_send_queue_move_to_tail(xqc_list_head_t *pos, xqc_list_head_t *head)
+ void
+ xqc_send_queue_move_to_high_pri(xqc_list_head_t *pos, xqc_send_queue_t *send_queue)
+ {
++    xqc_packet_out_t *packet, *queued;
++    xqc_list_head_t *it;
++
++    packet = xqc_list_entry(pos, xqc_packet_out_t, po_list);
+     xqc_list_del_init(pos);
++    /* RFC 9218 urgency is an application preference. Preserve native
++     * control precedence and FIFO within an urgency; never change path/CC
++     * selection. Existing unmarked high-priority traffic retains its order. */
++    xqc_list_for_each(it, &send_queue->sndq_send_packets_high_pri) {
++        queued = xqc_list_entry(it, xqc_packet_out_t, po_list);
++        if (queued->po_qos_valid
++            && (!packet->po_qos_valid
++                || packet->po_urgency < queued->po_urgency))
++        {
++            xqc_list_add_tail(pos, it);
++            return;
++        }
++    }
+     xqc_list_add_tail(pos, &send_queue->sndq_send_packets_high_pri);
+ }
+ 
+diff --git a/src/transport/xqc_stream.c b/src/transport/xqc_stream.c
+index 2279bd6..00f019d 100644
+--- a/src/transport/xqc_stream.c
++++ b/src/transport/xqc_stream.c
+@@ -1721,8 +1721,11 @@ xqc_stream_recv(xqc_stream_t *stream, unsigned char *recv_buf, size_t recv_buf_s
+         frame_left = stream_frame->data_length - stream_frame->next_read_offset;
+ 
+         if (read + frame_left <= recv_buf_size) {
+-            memcpy(recv_buf + read, stream_frame->data + stream_frame->next_read_offset,
+-                   frame_left);
++            if (frame_left) {
++                memcpy(recv_buf + read,
++                       stream_frame->data + stream_frame->next_read_offset,
++                       frame_left);
++            }
+             stream->stream_data_in.next_read_offset += frame_left;
+             stream_frame->next_read_offset = stream_frame->data_length;
+             read += frame_left;
+diff --git a/src/transport/xqc_stream.h b/src/transport/xqc_stream.h
+index 3ccd004..eefe06a 100644
+--- a/src/transport/xqc_stream.h
++++ b/src/transport/xqc_stream.h
+@@ -251,6 +251,9 @@ struct xqc_stream_s {
+     char end_trans_state[XQC_STREAM_TRANSPORT_STATE_SZ];
+ 
+     xqc_stream_priority_t stream_priority;
++    uint8_t qos_valid;
++    uint8_t qos_urgency;
++    uint8_t qos_dscp;
+     struct {
+         xqc_flag_t enable_fec;
+ 
+diff --git a/tests/unittest/main.c b/tests/unittest/main.c
+index 8c14f76..dcdf0b1 100644
+--- a/tests/unittest/main.c
++++ b/tests/unittest/main.c
+@@ -500,6 +500,12 @@ main(int argc, char *argv[])
+         || !CU_add_test(pSuite, "xqc_test_crypto_in_0rtt_emits_connection_close", xqc_test_crypto_in_0rtt_emits_connection_close)
+         || !CU_add_test(pSuite, "xqc_test_crypto", xqc_test_crypto)
+         || !CU_add_test(pSuite, "xqc_test_hp_sample_boundary", xqc_test_hp_sample_boundary)
++        || !CU_add_test(pSuite, "xqc_test_packet_qos_order_and_copy",
++                        xqc_test_packet_qos_order_and_copy)
++        || !CU_add_test(pSuite, "xqc_test_packet_qos_invalid_and_default",
++                        xqc_test_packet_qos_invalid_and_default)
++        || !CU_add_test(pSuite, "xqc_test_large_pool_alignment_and_overflow",
++                        xqc_test_large_pool_alignment_and_overflow)
+         || !CU_add_test(pSuite, "xqc_test_rfc9001_chacha20_hp_mask",
+                         xqc_test_rfc9001_chacha20_hp_mask)
+         || !CU_add_test(pSuite, "xqc_test_rfc9001_chacha20_hp_unaligned_sample",
+diff --git a/tests/unittest/xqc_packet_test.c b/tests/unittest/xqc_packet_test.c
+index 92aac94..b5fd40b 100644
+--- a/tests/unittest/xqc_packet_test.c
++++ b/tests/unittest/xqc_packet_test.c
+@@ -19,6 +19,87 @@
+ #include "src/transport/xqc_packet_out.h"
+ #include "src/transport/xqc_frame_parser.h"
+ #include "src/transport/xqc_recv_record.h"
++#include "src/transport/xqc_send_queue.h"
++#include "src/common/xqc_memory_pool.h"
++
++void
++xqc_test_large_pool_alignment_and_overflow(void)
++{
++    xqc_memory_pool_t pool = {0};
++    unsigned char *payload;
++
++    for (size_t size = 1; size < 8192; size += 127) {
++        payload = xqc_palloc_large(&pool, size);
++        CU_ASSERT_PTR_NOT_NULL_FATAL(payload);
++        CU_ASSERT_EQUAL((uintptr_t)payload % XQC_ALIGNMENT, 0);
++        memset(payload, 0x5a, size);
++    }
++    CU_ASSERT_PTR_NULL(xqc_palloc_large(&pool, SIZE_MAX));
++    while (pool.large) {
++        xqc_memory_large_t *allocation = pool.large;
++        pool.large = allocation->next;
++        xqc_free(allocation);
++    }
++}
++
++/* RFC 9218 sections 4.1 and 9: local urgency ordering keeps control
++ * precedence and same-urgency FIFO. Packet copies keep local metadata. */
++void
++xqc_test_packet_qos_order_and_copy(void)
++{
++    xqc_send_queue_t q = {0};
++    xqc_packet_out_t packets[9] = {0};
++    xqc_list_head_t *pos;
++    unsigned expected[] = {7, 6, 5, 4, 3, 2, 1, 0, 8};
++    unsigned i = 0;
++
++    xqc_init_list_head(&q.sndq_send_packets_high_pri);
++    for (i = 0; i < 9; i++) {
++        xqc_init_list_head(&packets[i].po_list);
++        packets[i].po_qos_valid = i != 7;
++        packets[i].po_urgency = i == 8 ? 7 : 7 - i;
++        packets[i].po_dscp = 46;
++        xqc_send_queue_move_to_high_pri(&packets[i].po_list, &q);
++    }
++    i = 0;
++    xqc_list_for_each(pos, &q.sndq_send_packets_high_pri) {
++        CU_ASSERT_PTR_EQUAL(pos, &packets[expected[i++]].po_list);
++    }
++    CU_ASSERT_EQUAL(i, 9);
++
++    xqc_packet_out_t *src = xqc_packet_out_create(1200);
++    xqc_packet_out_t *dst = xqc_packet_out_create(1200);
++    CU_ASSERT_PTR_NOT_NULL_FATAL(src);
++    CU_ASSERT_PTR_NOT_NULL_FATAL(dst);
++    src->po_qos_valid = 1;
++    src->po_urgency = 1;
++    src->po_dscp = 46;
++    src->po_payload = src->po_buf;
++    xqc_packet_out_copy(dst, src);
++    CU_ASSERT_EQUAL(dst->po_qos_valid, 1);
++    CU_ASSERT_EQUAL(dst->po_urgency, 1);
++    CU_ASSERT_EQUAL(dst->po_dscp, 46);
++    xqc_packet_out_destroy(src);
++    xqc_packet_out_destroy(dst);
++}
++
++void
++xqc_test_packet_qos_invalid_and_default(void)
++{
++    xqc_connection_t conn = {0};
++    xqc_h3_priority_t priority;
++
++    xqc_h3_priority_init(&priority);
++    CU_ASSERT_EQUAL(priority.dscp_valid, 0);
++    CU_ASSERT_EQUAL(conn.next_dgram_qos_valid, 0);
++    xqc_conn_set_dgram_qos(&conn, 1, 46);
++    CU_ASSERT_EQUAL(conn.next_dgram_qos_valid, 1);
++    CU_ASSERT_EQUAL(conn.next_dgram_dscp, 46);
++    xqc_conn_set_dgram_qos(&conn, 8, 46);
++    CU_ASSERT_EQUAL(conn.next_dgram_qos_valid, 0);
++    xqc_conn_set_dgram_qos(&conn, 1, 64);
++    CU_ASSERT_EQUAL(conn.next_dgram_qos_valid, 0);
++}
+ 
+ 
+ #define XQC_TEST_SHORT_HEADER_PACKET_A "\x40\xAB\x3f\x12\x0a\xcd\xef\x00\x89"
+diff --git a/tests/unittest/xqc_packet_test.h b/tests/unittest/xqc_packet_test.h
+index 37ec422..1f004d0 100644
+--- a/tests/unittest/xqc_packet_test.h
++++ b/tests/unittest/xqc_packet_test.h
+@@ -10,6 +10,9 @@ void xqc_test_long_header_packet_parse_cid();
+ void xqc_test_client_discards_received_zero_rtt(void);
+ void xqc_test_server_buffers_received_zero_rtt(void);
+ void xqc_test_packet_out_remained_size(void);
++void xqc_test_packet_qos_order_and_copy(void);
++void xqc_test_packet_qos_invalid_and_default(void);
++void xqc_test_large_pool_alignment_and_overflow(void);
+ void xqc_test_packet_encrypt_hp_sample_boundary();
+ void xqc_test_empty_pkt();
+ void xqc_test_stateless_reset_parse_boundary(void);
+diff --git a/openspec/changes/omr-qos-paths/design.md b/openspec/changes/omr-qos-paths/design.md
+new file mode 100644
+index 0000000..e371882
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/design.md
+@@ -0,0 +1,12 @@
++# Design
++The parent project explicitly pins mqvpn 74e2cd09b1cc811902e795a597390ceef503ad7e and XQUIC 1e117b540cd78914ea8216ebc7653bf04fc3f01f; retain these bases instead of migrating to current main. Private scoped branches feature/omr-qos-paths and dev/omr-qos-paths preserve originals. No publication is requested.
++MQVPN's platform applies a private endpoint manifest to its borrowed POSIX transport. Core remains sans-I/O. Path challenge, IDs, teardown and CC remain native. Existing HTTP priority (RFC9218) maps configured inner DSCP to STREAM urgency. Packet-local metadata carries the selected DSCP to the output callback, with GSO/mmsg explicitly rejected while classification is enabled; each send contains one QoS-marked packet. Default-off metadata must preserve ECN and recovery behavior. Pinned-pair structs may grow; no speculative exported functions.
++Tests: paired mapping/batch/error unit cases, Debug clang Werror ASan/UBSan, full XQUIC CUnit via scripts/validate.sh, MQVPN Debug ctest, native netns lifecycle suite, two destination IPs on one connection plus path validation and actual byte counts, bidirectional class capture/tc and priority ON/OFF under bulk load. Endpoint cases are integration tests in parent tests; no new shared case_test.sh numeric selectors are allocated. Existing selector coverage gaps must be reported.
++
++Full XQUIC UBSan (rather than only sanitized MQVPN) exposed pre-existing
++large-pool allocation returning a zero-array member at offset 12 on LP64,
++misaligning connections. Preserve the allocation-list layout but align the
++returned payload to XQC_ALIGNMENT with bounded padding and overflow rejection.
++Also avoid memcpy(NULL, ..., 0) in the first ALPN registration. These local
++memory fixes do not change wire behavior; add regression coverage and rerun
++the complete sanitizer build before deployment.
+diff --git a/openspec/changes/omr-qos-paths/proposal.md b/openspec/changes/omr-qos-paths/proposal.md
+new file mode 100644
+index 0000000..a0e7fb3
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/proposal.md
+@@ -0,0 +1,2 @@
++# OMR shared-tunnel QoS and authenticated endpoint selection
++Use the pinned mqvpn 0.19.2/XQUIC pair to carry the existing ROS class DSCP through shared STREAM/DATAGRAM scheduling and encrypted UDP output. Preserve unconfigured behavior, protocol encoding, congestion control and native validation. Multi-address destination selection remains a platform transport concern. No replacement QUIC/MPTCP protocol or stream scheduler.
+diff --git a/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md b/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md
+new file mode 100644
+index 0000000..e15e6cd
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md
+@@ -0,0 +1,7 @@
++# Requirements
++## Shared output
++With the feature enabled, encrypted packets must retain the highest configured inner class priority among their frames. UDP batches with different classes must not inherit an unrelated batch DSCP. STREAM scheduling uses existing HTTP priority, not a new path scheduler. With the feature disabled, legacy behavior remains unchanged.
++## Paths
++A path chooses only the administrator-admitted interface and remote address. A missing/malformed/insecure endpoint manifest fails closed. A second remote IP must be validated natively within the same QUIC connection. A wrong address must not be reported as an active path. Removal and return must use native lifecycle APIs.
++## Evidence
++Successful process startup or visible path IDs alone do not pass: capture both IPs and actual per-path byte deltas. Record unavailable or failed tests explicitly.
+diff --git a/openspec/changes/omr-qos-paths/tasks.md b/openspec/changes/omr-qos-paths/tasks.md
+new file mode 100644
+index 0000000..1852155
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/tasks.md
+@@ -0,0 +1,8 @@
++# Tasks
++- [ ] Implement bounded root-owned endpoint manifest and optional POSIX peer override; legacy unchanged.
++- [ ] Preserve native create/drop/re-add/reconnect lifecycle and verify two remote addresses on one connection.
++- [ ] Reuse HTTP stream priority and DATAGRAM metadata for seven user priorities.
++- [ ] Carry DSCP through packet construction/retransmission/batch send and preserve ECN.
++- [ ] Build using harness and sanitizer; run paired unit and endpoint tests.
++- [ ] Verify physical OMR-owned shared tunnel, priority ON/OFF and path recovery.
++- [ ] Export only scoped patches, provenance, compatibility limits and evidence to parent project.

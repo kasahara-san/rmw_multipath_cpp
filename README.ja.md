@@ -1,0 +1,271 @@
+# rmw_multipath_cpp
+
+[English](README.md) | 日本語
+
+`rmw_multipath_cpp` は、`rmw_zenoh_cpp` を基にした ROS 2 Humble 用のRMWです。アプリケーションのコードを変えずに、明示的なWANポリシーを適用し、既存のMPTCP・MPQUIC実装を通して複数のIP経路を使います。
+
+実装はアプリケーションに依存しません。ロボット名、ROSの名前空間、インタフェース名、アドレス、アプリケーションのポリシーは、PCごとに1つのJSON5ファイルに書きます。このリポジトリは単独で動作します。固定バージョンの依存ソフト（rmw_zenoh、プライベートZenoh SDK）は、ビルド時に自分で取得してビルドします。
+
+## 提供する機能
+
+- ROS 2の正式なRMW実装識別子 `rmw_multipath_cpp`。
+- Topic・Service・Actionごとの、方向と許可/拒否を持つポリシールール。
+- 優先度、信頼性、周波数・帯域の上限、キュー長、タイムアウト、トランスポートを持つ通信クラス。
+- 1本のTCPを共有せず、通信クラスごとに別のWANフローを使う。
+- OpenMPTCProuterによるMPTCPと、MQVPN/XQUICによるMPQUIC。
+- 登録済みのEthernet・Wi-Fi・携帯網・ルーティングされたIP経路の自動検出、受け入れ、喪失、復旧。
+- 権限を持つネットワークサービスを、一般ユーザのROSプロセスから分離。
+- Router・VPN・経路・ROSの観測に鮮度（取得時刻と有効期限）を持たせる。
+- 未対応・危険な組み合わせを拒否する schema v3 の設定。
+
+ROSのPublisherがBest Effortでも、MPTCPは信頼性のあるバイトストリームです。MPQUICは、バックエンドが対応していれば、QUICのストリームとデータグラムで両者を区別できます。こうした違いは、ROSのQoSを黙って変えるのではなく、検証結果と機能情報で報告します。
+
+## アーキテクチャ
+
+```mermaid
+flowchart LR
+  APP1[ROS 2アプリ] --> RMW1[rmw_multipath_cpp]
+  RMW1 --> Z1[このPCのZenoh Router]
+  Z1 --> P1[WANポリシーとクラス別フロー]
+  P1 --> B{ネットワークバックエンド}
+  B --> MPTCP[OpenMPTCProuter / MPTCP]
+  B --> MPQUIC[MQVPN / MPQUIC]
+  MPTCP --> PATHS[登録済みのIP経路]
+  MPQUIC --> PATHS
+  PATHS --> B2[相手PCのバックエンド]
+  B2 --> Z2[相手PCのZenoh Router]
+  Z2 --> RMW2[rmw_multipath_cpp]
+  RMW2 --> APP2[ROS 2アプリ]
+  CFG[PCごとに1つのJSON5] --> RMW1
+  CFG --> P1
+  CFG --> B
+  NM[権限を持つネットワーク管理] --> B
+  NM --> PATHS
+```
+
+ルールでWAN転送を許可しない限り、ROSの通信はPC内にとどまります。Actionのルール1件は、SendGoal・CancelGoal・GetResult・Feedback・Statusに展開されます。Actionの内部名を利用者が列挙する必要はありません。
+
+## 対応環境
+
+保守しているビルド対象は Ubuntu 22.04 と ROS 2 Humble です。リポジトリには、x86_64での実機検証の証跡と、以前のaarch64ビルドの証跡があります。カーネル、OpenMPTCProuter、MQVPN、NICの機能は機種ごとに違うため、対象の機種ごとにビルドと検証が必要です。
+
+データ経路は `mptcp` と `mpquic` です。
+
+## 起動手順
+
+rmw_zenoh と同じ使い方です。1台だけなら設定ファイルは不要です。2台をOpenMPTCProuter（OMR）経由でつなぐ場合は、①〜⑤を上から順に実行します。
+
+| 役割 | このリポジトリでの呼び名 | OMR上の役割 |
+|---|---|---|
+| 管制側のPC | 管制PC（`node.role: server`） | OMR Server（nspawnコンテナ） |
+| ロボット側のPC | ロボットPC（`node.role: router`） | OMR Router（QEMU上のOMR VM） |
+
+**① 事前準備（両方のPC、初回のみ）**
+
+```bash
+sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf
+```
+
+初回のビルドでは、rmw_zenoh、Zenoh、Rustツールチェーンを `.deps/` にダウンロードします（インターネット接続と約6 GBの空き容量が必要）。
+
+データ用の回線は、NetworkManagerで `ipv4.never-default yes` にしておきます。デフォルトルートを持つ回線は管理用（SSH・インターネット）とみなされ、ROSの通信には使われません。
+
+**② ビルドとペアリング（両方のPC、一般ユーザで実行）**
+
+```bash
+./multipath setup            # ビルド、~/.config/rmw_multipath/node.json5 の生成、Routerの常駐化
+./multipath pair code        # このPCのペアリングコードを表示する
+./multipath pair add CODE    # 相手PCのコードを貼り付ける（どちらが先でもよい）
+```
+
+通信クラスと許可ルールを使う場合は、ここで両方のPCの `node.json5` に同じ `communication` を書き、`./multipath validate` で確認します（[パラメータ](#パラメータ)を参照）。
+
+**③ OMR Serverの構築（管制PC）**
+
+```bash
+sudo ./multipath omr-server --peer-id <ロボットPCのPeerID>
+sudo ./multipath enroll
+```
+
+- PeerIDは、ロボットPCの `/var/lib/rmw-multipath-v3-pki/router/identity.json` にあります。
+- `omr-server` は何度実行しても安全です。動いているトンネルは止めません。
+- `node.json5` を変更したら、もう一度実行します。
+
+**④ OMR Routerの登録（ロボットPC）**
+
+```bash
+sudo ./multipath enroll
+```
+
+OMR Router本体（OMR VM、NICの割り当て、VM内のMQVPNクライアント）は、まだ1コマンドで構築できません。`bringup/` の `install-addresses.py`、`provision-omr-router-vm.py`、`install-omr-links.py`、`install-omr-router-runtime.py`、`install-peer-network.py` を順に使って構築します。
+
+**⑤ 確認と利用**
+
+```bash
+./multipath status           # 両方のPC: Routerと回線の状態
+./multipath verify           # 管制PC: 2台をまたぐ機能試験と負荷試験（ロボットPCはSSHで自動操作）
+
+export RMW_IMPLEMENTATION=rmw_multipath_cpp
+ros2 run demo_nodes_cpp talker   # 既存のROS 2ノードをそのまま起動する
+```
+
+Routerはログイン時に自動で起動します。再起動は `systemctl --user restart rmw-multipath-router` です。
+
+## パラメータ
+
+### どこに書くか
+
+利用者が編集するのは、PCごとの **`~/.config/rmw_multipath/node.json5`** の1ファイルだけです。このファイルはgit管理外です。他の設定はすべてこのファイルから生成されるため、手で編集しません。
+
+| 種類 | 置き場所 | 作成方法 |
+|---|---|---|
+| 利用者の設定 | `~/.config/rmw_multipath/node.json5` | `setup` / `pair` で生成し、必要な部分だけ手で編集する |
+| 全項目の見本 | [examples/reference.json5](examples/reference.json5) | — |
+| root用の生成物 | `/etc/multipath/*.json`、`/etc/rmw-multipath/` | `omr-server` / `enroll` が生成する |
+| 秘密情報 | `/etc/rmw-multipath/credentials/`（MQVPNのPSKとTLS、Shadowsocks）、`/var/lib/multipath/pki`（CA） | 管理者が一度だけ用意する。gitには入れない |
+
+設定ファイルは、`RMW_MULTIPATH_CONFIG_FILE` → `~/.config/rmw_multipath/node.json5` → `/etc/rmw-multipath/node.json5` の順に探し、最初に見つかったものを使います。
+
+### node：このPC自身
+
+| キー | 選択肢 | 効果 |
+|---|---|---|
+| `id` | 英小文字で始まる識別子（既定: ホスト名） | ルールの `from` / `to` で使う名前 |
+| `role` | `server` / `router` | `server` は OMR Server（管制側）、`router` は OMR Router（ロボット側）。`pair` が自動で決める |
+| `ros_domain_id` | 整数（既定: `ROS_DOMAIN_ID`） | このPCのROSドメイン |
+| `logical_domain` | 整数（既定: `ros_domain_id`） | 2台の間で共有するドメイン。2台の `ROS_DOMAIN_ID` が異なっても、この値をそろえればつながる |
+
+### peers：相手のPC（`pair add` が自動で書く）
+
+| キー | 選択肢 | 効果 |
+|---|---|---|
+| `id` | 相手の `node.id` | ルールで相手を指す名前 |
+| `addresses` | IPアドレスの配列 | 相手を探す候補のアドレス（`omr.discovery: static` のときは必須） |
+| `transports` | `mpquic` / `mptcp` の部分集合（既定: 両方） | この相手との通信に使えるトランスポート |
+| `application_address` | IPv4アドレス | OMRトンネル内での相手のアドレス。`omr.application_address` と同時に指定する |
+
+### omr：回線とトランスポート
+
+| キー | 選択肢 | 効果 |
+|---|---|---|
+| `interfaces` | `"auto"` / NIC名の配列 | データを流す回線。`auto` はリンクアップしていてIPアドレスを持つNICを使う。**回線を変えたらここを直す** |
+| `management_interfaces` | NIC名の配列 | ROSの通信には絶対に使わない回線（SSH・インターネット用） |
+| `discovery` | `multicast`（既定） / `static` | 相手の探し方。`static` は `peers[].addresses` だけを使う |
+| `application_address` | IPv4アドレス（例: `10.249.0.1`） | OMRトンネル内での自分のアドレス |
+| `transports.mpquic.scheduler` | `wlb`（既定） / `minrtt` / `wlb_udp_pin` / `backup_fec` | MPQUICでパケットをどの回線に送るか。`wlb`: 回線の状態に応じて重み付けして分散する。`minrtt`: 最も遅延が小さい回線を優先する。`wlb_udp_pin`: wlbを基本に、UDPのフローを同じ回線に固定する。`backup_fec`: 予備回線と前方誤り訂正で冗長化する |
+| `transports.mpquic.congestion_control` | `bbr2`（既定） / `bbr` / `cubic` / `none` | MPQUICの輻輳制御。`bbr2`/`bbr` は帯域と遅延を推定し、遅延を抑える。`cubic` は損失を基準に調整する。`none` は制御しない（試験用） |
+| `transports.mptcp.scheduler` | `default` | MPTCPのサブフロー選択。現在のOMR VMのカーネルで使えるのは `default` だけ |
+| `transports.mptcp.congestion_control` | `cubic`（既定） / `reno` | MPTCPの輻輳制御。両方のPCで使えるものに限られる |
+| `transports.*.enabled` | `true` / `false` | そのトランスポートを使うかどうか |
+| `overlay_ipv4` | プライベートな/16以上のネットワーク（既定: `10.248.0.0/15`） | トンネルのアドレス帯。他の網と重なるときだけ変える |
+
+### communication：通信クラスと許可ルール（優先度制御と遮断）
+
+`communication` を書かなければ、全通信が1つの `default` クラス（優先度5、MPQUIC）で相手に届きます（rmw_zenohと同じ）。`rules` を1つでも書くと、**書いていないTopic・Service・ActionはPCの外に出なくなります**（`unlisted: "deny"`）。同じPC内のROS通信には影響しません。
+
+**クラス**（`classes.<名前>`）：通信の扱い方を決めます。
+
+| キー | 選択肢 | 効果 |
+|---|---|---|
+| `priority` | 1（最高）〜7 | Zenoh内の送信順序と、回線に出るときのDSCPが決まる。1→46(EF)、2→34(AF41)、3→26(AF31)、4→18(AF21)、5→0(BE)、6→8(CS1)、7→1(LE)。DSCPとポートは自動で決まり、書く必要はない |
+| `reliability` | `reliable` / `best_effort` / `inherit` | `reliable`: 回線が詰まると送信側で待ち、取りこぼさない。`best_effort`: 詰まったら古いものを捨て、遅延を優先する。`inherit`: 各Publisherの設定に従う（MPQUICのみ）。ServiceとActionには `reliable` か `inherit` が必要 |
+| `transport` | `mpquic` / `mptcp` | `mpquic`: UDPベースで、遅延と損失に強い。`mptcp`: TCPベースの確実なバイトストリーム。`best_effort` とは組み合わせられない |
+| `express` | `true` / `false`（既定: 優先度2以下で `true`） | まとめて送らず、すぐ送信する。遅延は減るが、送信効率は下がる |
+| `maximum_frequency_hz` | 正の数 | 送信側でこの周波数まで間引く（Topicのみ） |
+| `bandwidth_limit_mbps` | 正の数 | 回線に出るときに、このクラスの帯域を上限で制限する（超えた分は破棄） |
+| `queue_size` | 1〜16（既定: 2） | 送信待ちのバッファ数。大きいとバーストに強くなるが、遅延が増える。Zenohの優先度ごとに1つなので、同じ `priority` のクラスが複数あると、後に書いたクラスの値になる |
+| `timeout_ms` | 1〜3600000 | ServiceとActionの応答待ちの上限 |
+
+**ルール**（`rules[]`）：どのROS通信をどのクラスで外に出すかを決めます。
+
+| キー | 選択肢 | 効果 |
+|---|---|---|
+| `kind` | `topic` / `service` / `action` | `action` 1件で、SendGoal・Cancel・Result・Feedback・Statusをまとめて許可する |
+| `name`, `type` | 完全一致のROS名と型（例: `std_msgs/msg/String`） | 対象の通信（ワイルドカード不可） |
+| `class` | `classes` で定義した名前 | 適用する扱い |
+| `from`, `to` | `node.id` / `peers[].id` | 方向。Topicは発行側→購読側、Service・Actionは呼び出し側→提供側 |
+| `allow` | `true`（既定） / `false` | `false` で明示的に遮断する |
+| `bidirectional` | 既定: Service・Actionは `true`、Topicは `false` | 逆方向も許可する |
+
+2台の `communication` は同じ内容にしてください。設定例（論文の3クラス）:
+
+```json5
+communication: {
+  classes: {
+    command: { priority: 1, reliability: "reliable",    transport: "mpquic", queue_size: 8 },
+    history: { priority: 1, reliability: "reliable",    transport: "mptcp" },
+    state:   { priority: 3, reliability: "best_effort", transport: "mpquic", maximum_frequency_hz: 30 },
+  },
+  rules: [
+    { kind: "topic",  name: "/robot/state", type: "std_msgs/msg/String",
+      class: "state",   from: "robot", to: "control" },
+    { kind: "action", name: "/robot/move",  type: "example_interfaces/action/Fibonacci",
+      class: "command", from: "control", to: "robot" },
+  ],
+}
+```
+
+### その他
+
+| セクション | 主なキー | 効果 |
+|---|---|---|
+| `zenoh` | `queries_default_timeout_ms`（既定: 600000）、`shared_memory`（既定: false） | Zenohのクエリのタイムアウトと、共有メモリの使用 |
+| `monitoring` | `enabled`（既定: true）、`interval_seconds`（既定: 2） | 回線とVPNの状態を観測する周期 |
+
+設定を変えたら `./multipath validate` で確認し、Routerを再起動します。回線やOMRに関わる項目（`omr`、クラスの追加・削除）を変えた場合は、管制PCで `sudo ./multipath omr-server ...` を、両方のPCで `sudo ./multipath enroll` を再実行します。
+
+## rootでの手動登録
+
+`multipath enroll` は次の手順を自動化したものです。独自の構成では、これらを個別に使うこともできます:
+
+```bash
+python3 bringup/render-root-v3.py \
+  --config ~/.config/rmw_multipath/node.json5 \
+  --omr-delegation /etc/rmw-multipath/omr-delegation.json \
+  --output /tmp/rmw-multipath-enrollment
+sudo bash bringup/install-backend-instance.sh \
+  INSTANCE /tmp/rmw-multipath-enrollment/backend-PEER.json
+sudo bash bringup/install-omr-agent.sh \
+  /tmp/rmw-multipath-enrollment/omr-agent.json
+```
+
+登録内容は、rootのサービスが使ってよいインタフェース、相手PC、経路、ポート、認証情報を制限します。設定ファイルからこの権限を広げることはできません。
+
+## ネットワークの振る舞い
+
+権限を持つ管理部は、物理的な接続、相手への到達性、VPNの確立、使える経路、ROSの配送、要求/応答の成功を、別々の観測として扱います。どの観測にも取得時刻と有効期限があり、期限切れの情報は `STALE` または `UNKNOWN` になります。
+
+インタフェースは、管理者が登録した候補から選ばれます。管理用の経路は常に除外されます。管理部は、リンクの追加と削除、1経路への縮退、全経路断の待機、復帰した経路への再参加を行います。プロトコル固有のフェイルオーバーが使える場合はそれを使います。サブフローや経路が表示されているだけでは、その経路でペイロードが流れた証拠とは見なしません。
+
+設定の適用は、生成ファイル、経路、トラフィック制御、バックエンドの状態、サービスをまたいでトランザクション的に行います。適用に失敗した場合は前回の設定に戻し、復旧しきれなかった場合はそれを明示的に報告します。
+
+## リポジトリの構成
+
+| パス | 内容 |
+|---|---|
+| [`multipath`](multipath) | コマンドの入口 |
+| [`ros2_ws/src/rmw_multipath_cpp/`](ros2_ws/src/rmw_multipath_cpp/) | C++のRMWとRouterの中核 |
+| [`control/multipath/`](control/multipath/) | 設定、ポリシー、Routerの実行時処理、OMRとの境界、rootサービス |
+| [`bringup/`](bringup/) | ビルド、登録、OMR Server/Routerの構築、サービス、障害注入と評価の起動 |
+| [`examples/`](examples/) | 設定例 |
+| [`tests/`](tests/) | 単体テスト（`python3 -m pytest`）、2台検証、実機試験、性能評価 |
+| [`docs/`](docs/) | 仕様、検証記録、制約、ライセンス |
+| [`patches/`](patches/) | 第三者ソフトへのパッチ記録 |
+| `.deps/`, `build/`, `install/`, `log/`, `evidence/`, `state/` | ローカルで生成されるもの。git管理外 |
+
+## テスト
+
+```bash
+python3 -m pytest            # 単体テスト（ネットワークは変更しない）
+./multipath verify           # 管制PC: 2台をまたぐ機能・遮断・負荷・DSCPの検証
+```
+
+`verify` はロボットPCをSSHで操作し、実行中は両方のPCで `sudo -n`（tcpdumpとコンテナ内カウンタの読み取り）が必要です。
+
+## 文書
+
+[`docs/README.md`](docs/README.md) を参照してください。現在の通信経路の詳細は [`docs/COMMUNICATION_SPEC_FOR_AI_20261208.md`](docs/COMMUNICATION_SPEC_FOR_AI_20261208.md) にあります。
+
+## ライセンス
+
+Apache-2.0。[`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、[`docs/DEPENDENCIES.txt`](docs/DEPENDENCIES.txt) を参照してください。

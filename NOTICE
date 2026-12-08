@@ -1,0 +1,10 @@
+rmw_multipath_cpp / ROS 2 multipath management prototype
+New source files: Apache-2.0, except files with another explicit notice.
+Native RMW API implementation is compiled from ros2/rmw_zenoh 0.1.11, commit
+93828796adeeb0dfd0bae3baffafd741cb322863. Upstream copyright, Apache-2.0 and
+BSD-2-Clause source notices are retained by prepare_upstream.py.
+Zenoh and third-party libraries retain their own licenses.
+measurement.py and qos.py reuse the surrounding legacy project through symlinks;
+the source repository has no top-level license declaration. This NOTICE does not
+relicense those pre-existing files. Confirm redistribution rights before an OSS
+release containing that legacy code. See docs/DEPENDENCIES.txt.

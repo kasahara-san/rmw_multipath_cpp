@@ -1,0 +1,14 @@
+.deps/
+evidence/
+build/
+build-*/
+install/
+install-*/
+log/
+log-*/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+state/
+*.egg-info/

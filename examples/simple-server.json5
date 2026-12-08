@@ -1,0 +1,8 @@
+// Two-PC setup as written by `multipath init` + `multipath pair`.
+// Everything else (Zenoh ids, ports, classes, domain) is derived; all ROS
+// traffic is exchanged with the peer.  The other PC uses role "router" and
+// lists this PC ("control") as its peer.
+{
+  node: { id: "control", role: "server" },
+  peers: [{ id: "robot" }],
+}

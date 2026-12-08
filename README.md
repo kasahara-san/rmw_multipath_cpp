@@ -1,0 +1,271 @@
+# rmw_multipath_cpp
+
+English | [日本語](README.ja.md)
+
+`rmw_multipath_cpp` is a ROS 2 Humble RMW based on `rmw_zenoh_cpp`. It keeps application code unchanged while applying an explicit WAN policy and using multiple IP paths through existing MPTCP and MPQUIC implementations.
+
+The implementation is application independent. Robot names, ROS namespaces, interface names, addresses, and application policies live in one JSON5 file per PC. This repository is self-contained: it fetches and builds its pinned dependencies (rmw_zenoh, a private Zenoh SDK) itself.
+
+## What it provides
+
+- A real ROS 2 RMW implementation identifier: `rmw_multipath_cpp`.
+- Topic, Service, and Action policy rules with direction and allow/deny decisions.
+- Communication classes with priority, reliability intent, rate and bandwidth limits, queue size, timeout, and transport selection.
+- Separate WAN flows per communication class instead of one shared TCP stream.
+- MPTCP through OpenMPTCProuter and MPQUIC through MQVPN/XQUIC.
+- Automatic discovery, admission, loss, and recovery of enrolled Ethernet, Wi-Fi, cellular, and routed IP paths.
+- A privileged network service separated from unprivileged ROS processes.
+- Freshness-aware Router, VPN, path, and ROS observations.
+- A schema-v3 configuration that rejects unsupported or unsafe combinations.
+
+MPTCP is a reliable byte stream even when a ROS publisher uses Best Effort QoS. MPQUIC can preserve the distinction using QUIC streams and datagrams when the installed backend supports them. The validator and capability data report such differences rather than silently changing ROS QoS.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  APP1[ROS 2 applications] --> RMW1[rmw_multipath_cpp]
+  RMW1 --> Z1[local Zenoh Router]
+  Z1 --> P1[WAN policy and class flows]
+  P1 --> B{network backend}
+  B --> MPTCP[OpenMPTCProuter / MPTCP]
+  B --> MPQUIC[MQVPN / MPQUIC]
+  MPTCP --> PATHS[enrolled IP paths]
+  MPQUIC --> PATHS
+  PATHS --> B2[peer backend]
+  B2 --> Z2[peer Zenoh Router]
+  Z2 --> RMW2[rmw_multipath_cpp]
+  RMW2 --> APP2[ROS 2 applications]
+  CFG[one JSON5 file per PC] --> RMW1
+  CFG --> P1
+  CFG --> B
+  NM[privileged network manager] --> B
+  NM --> PATHS
+```
+
+Local ROS traffic remains local unless a rule permits WAN transfer. An Action rule expands to SendGoal, CancelGoal, GetResult, Feedback, and Status traffic. Users do not have to list hidden Action endpoints.
+
+## Supported environment
+
+The maintained build targets Ubuntu 22.04 and ROS 2 Humble. The current repository contains x86_64 physical validation evidence and earlier aarch64 build evidence. Rebuilding and validating on each target machine remains required because kernel, OpenMPTCProuter, MQVPN, and NIC capabilities differ.
+
+The normal data plane supports `mptcp` and `mpquic`.
+
+## Getting started
+
+It is used like rmw_zenoh. A single PC needs no configuration file. To connect two PCs through OpenMPTCProuter (OMR), run steps 1 to 5 in order.
+
+| Machine | Name in this repository | OMR role |
+|---|---|---|
+| Operator side | control PC (`node.role: server`) | OMR Server (systemd-nspawn container) |
+| Robot side | robot PC (`node.role: router`) | OMR Router (OMR VM on QEMU) |
+
+**1. Prerequisites (both PCs, once)**
+
+```bash
+sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf
+```
+
+The first build downloads rmw_zenoh, Zenoh and a Rust toolchain into `.deps/` (Internet access and about 6 GB of disk are needed).
+
+Set `ipv4.never-default yes` in NetworkManager on every data path. An interface that holds a default route is treated as management (SSH/Internet) and never carries ROS traffic.
+
+**2. Build and pair (both PCs, as the ROS user)**
+
+```bash
+./multipath setup            # build, write ~/.config/rmw_multipath/node.json5, start the Router service
+./multipath pair code        # print this PC's pairing code
+./multipath pair add CODE    # paste the other PC's code (either order)
+```
+
+To use communication classes and allow rules, write the same `communication` section into `node.json5` on both PCs now and check it with `./multipath validate` (see [Parameters](#parameters)).
+
+**3. Provision the OMR Server (control PC)**
+
+```bash
+sudo ./multipath omr-server --peer-id <robot PC PeerID>
+sudo ./multipath enroll
+```
+
+- The PeerID is in `/var/lib/rmw-multipath-v3-pki/router/identity.json` on the robot PC.
+- `omr-server` is safe to rerun; it does not stop a running tunnel.
+- Rerun it after changing `node.json5`.
+
+**4. Enroll the OMR Router (robot PC)**
+
+```bash
+sudo ./multipath enroll
+```
+
+The OMR Router itself (OMR VM, NIC attachment, MQVPN client inside the VM) cannot yet be built with one command. Build it with `install-addresses.py`, `provision-omr-router-vm.py`, `install-omr-links.py`, `install-omr-router-runtime.py` and `install-peer-network.py` in `bringup/`, in that order.
+
+**5. Check and use**
+
+```bash
+./multipath status           # both PCs: Router and path status
+./multipath verify           # control PC: two-PC functional and load test (drives the robot PC over SSH)
+
+export RMW_IMPLEMENTATION=rmw_multipath_cpp
+ros2 run demo_nodes_cpp talker   # any existing ROS 2 node, unchanged
+```
+
+The Router starts automatically at login. Restart it with `systemctl --user restart rmw-multipath-router`.
+
+## Parameters
+
+### Where parameters live
+
+The only file a user edits is **`~/.config/rmw_multipath/node.json5`** on each PC. It is not tracked by Git. Everything else is generated from it and is not edited by hand.
+
+| Kind | Location | Created by |
+|---|---|---|
+| User configuration | `~/.config/rmw_multipath/node.json5` | `setup` / `pair`; edit only what you need |
+| Every field, annotated | [examples/reference.json5](examples/reference.json5) | — |
+| Generated root files | `/etc/multipath/*.json`, `/etc/rmw-multipath/` | `omr-server` / `enroll` |
+| Secrets | `/etc/rmw-multipath/credentials/` (MQVPN PSK and TLS, Shadowsocks), `/var/lib/multipath/pki` (CA) | prepared once by the administrator; never in Git |
+
+The configuration is looked up in this order and the first file found is used: `RMW_MULTIPATH_CONFIG_FILE` → `~/.config/rmw_multipath/node.json5` → `/etc/rmw-multipath/node.json5`.
+
+### node: this PC
+
+| Key | Values | Effect |
+|---|---|---|
+| `id` | identifier starting with a lowercase letter (default: host name) | name used in rule `from` / `to` |
+| `role` | `server` / `router` | `server` is the OMR Server (control side), `router` the OMR Router (robot side). Set by `pair` |
+| `ros_domain_id` | integer (default: `ROS_DOMAIN_ID`) | this PC's ROS domain |
+| `logical_domain` | integer (default: `ros_domain_id`) | domain shared by both PCs. The PCs connect even with different `ROS_DOMAIN_ID` values as long as this matches |
+
+### peers: the other PC (written by `pair add`)
+
+| Key | Values | Effect |
+|---|---|---|
+| `id` | the other PC's `node.id` | name of the peer in rules |
+| `addresses` | array of IP addresses | candidate addresses for finding the peer (required with `omr.discovery: static`) |
+| `transports` | subset of `mpquic` / `mptcp` (default: both) | transports allowed with this peer |
+| `application_address` | IPv4 address | the peer's address inside the OMR tunnel. Set together with `omr.application_address` |
+
+### omr: paths and transports
+
+| Key | Values | Effect |
+|---|---|---|
+| `interfaces` | `"auto"` / array of NIC names | paths that carry data. `auto` uses NICs that are up and have an IP address. **Change this when the paths change** |
+| `management_interfaces` | array of NIC names | paths never used for ROS traffic (SSH/Internet) |
+| `discovery` | `multicast` (default) / `static` | how the peer is found. `static` uses only `peers[].addresses` |
+| `application_address` | IPv4 address (e.g. `10.249.0.1`) | this PC's address inside the OMR tunnel |
+| `transports.mpquic.scheduler` | `wlb` (default) / `minrtt` / `wlb_udp_pin` / `backup_fec` | which path MPQUIC sends each packet on. `wlb`: weighted spreading by path state. `minrtt`: prefer the lowest-latency path. `wlb_udp_pin`: wlb, but each UDP flow stays on one path. `backup_fec`: redundancy with backup paths and forward error correction |
+| `transports.mpquic.congestion_control` | `bbr2` (default) / `bbr` / `cubic` / `none` | MPQUIC congestion control. `bbr2`/`bbr` estimate bandwidth and delay and keep latency low. `cubic` reacts to loss. `none` disables it (testing only) |
+| `transports.mptcp.scheduler` | `default` | MPTCP subflow selection. The current OMR VM kernel offers only `default` |
+| `transports.mptcp.congestion_control` | `cubic` (default) / `reno` | MPTCP congestion control; limited to what both PCs support |
+| `transports.*.enabled` | `true` / `false` | whether the transport is used |
+| `overlay_ipv4` | private network of /16 or larger (default: `10.248.0.0/15`) | tunnel address range. Change it only if it overlaps another network |
+
+### communication: classes and allow rules (priority and filtering)
+
+Without `communication`, all traffic reaches the peer in one `default` class (priority 5, MPQUIC), as with rmw_zenoh. Once at least one rule is listed, **unlisted Topics, Services and Actions never leave the PC** (`unlisted: "deny"`). ROS traffic inside the PC is not affected.
+
+**Classes** (`classes.<name>`) define how traffic is treated.
+
+| Key | Values | Effect |
+|---|---|---|
+| `priority` | 1 (highest) to 7 | send order inside Zenoh and the DSCP on the wire: 1→46 (EF), 2→34 (AF41), 3→26 (AF31), 4→18 (AF21), 5→0 (BE), 6→8 (CS1), 7→1 (LE). DSCP and ports are derived; do not write them |
+| `reliability` | `reliable` / `best_effort` / `inherit` | `reliable`: the sender waits when the path is congested and nothing is dropped. `best_effort`: old samples are dropped under congestion; latency first. `inherit`: follow each publisher's QoS (MPQUIC only). Services and Actions require `reliable` or `inherit` |
+| `transport` | `mpquic` / `mptcp` | `mpquic`: UDP-based, robust to delay and loss. `mptcp`: TCP-based reliable byte stream; cannot be combined with `best_effort` |
+| `express` | `true` / `false` (default: `true` for priority ≤ 2) | send immediately without batching; lower latency, lower efficiency |
+| `maximum_frequency_hz` | positive number | the sender downsamples to this rate (Topics only) |
+| `bandwidth_limit_mbps` | positive number | caps the class bandwidth where it leaves on a path; excess is dropped |
+| `queue_size` | 1 to 16 (default: 2) | send buffer count; larger absorbs bursts but adds latency. There is one queue per Zenoh priority, so classes with the same `priority` share it and the class written last wins |
+| `timeout_ms` | 1 to 3600000 | reply timeout for Services and Actions |
+
+**Rules** (`rules[]`) select which ROS traffic leaves the PC and in which class.
+
+| Key | Values | Effect |
+|---|---|---|
+| `kind` | `topic` / `service` / `action` | one `action` rule allows SendGoal, Cancel, Result, Feedback and Status together |
+| `name`, `type` | exact ROS name and type (e.g. `std_msgs/msg/String`) | the traffic concerned (no wildcards) |
+| `class` | a name defined in `classes` | treatment applied |
+| `from`, `to` | `node.id` / `peers[].id` | direction. Topic: publisher → subscriber; Service/Action: caller → server |
+| `allow` | `true` (default) / `false` | `false` blocks explicitly |
+| `bidirectional` | default `true` for Service/Action, `false` for Topic | also allow the reverse direction |
+
+Keep `communication` identical on both PCs. Example (the three classes from the paper):
+
+```json5
+communication: {
+  classes: {
+    command: { priority: 1, reliability: "reliable",    transport: "mpquic", queue_size: 8 },
+    history: { priority: 1, reliability: "reliable",    transport: "mptcp" },
+    state:   { priority: 3, reliability: "best_effort", transport: "mpquic", maximum_frequency_hz: 30 },
+  },
+  rules: [
+    { kind: "topic",  name: "/robot/state", type: "std_msgs/msg/String",
+      class: "state",   from: "robot", to: "control" },
+    { kind: "action", name: "/robot/move",  type: "example_interfaces/action/Fibonacci",
+      class: "command", from: "control", to: "robot" },
+  ],
+}
+```
+
+### Other sections
+
+| Section | Main keys | Effect |
+|---|---|---|
+| `zenoh` | `queries_default_timeout_ms` (default: 600000), `shared_memory` (default: false) | Zenoh query timeout and shared memory |
+| `monitoring` | `enabled` (default: true), `interval_seconds` (default: 2) | how often path and VPN state is observed |
+
+After a change, run `./multipath validate` and restart the Router. If you changed paths or OMR-related items (`omr`, adding or removing classes), rerun `sudo ./multipath omr-server ...` on the control PC and `sudo ./multipath enroll` on both PCs.
+
+## Manual root enrollment
+
+`multipath enroll` automates the following reviewed steps, which remain available for custom deployments:
+
+```bash
+python3 bringup/render-root-v3.py \
+  --config ~/.config/rmw_multipath/node.json5 \
+  --omr-delegation /etc/rmw-multipath/omr-delegation.json \
+  --output /tmp/rmw-multipath-enrollment
+sudo bash bringup/install-backend-instance.sh \
+  INSTANCE /tmp/rmw-multipath-enrollment/backend-PEER.json
+sudo bash bringup/install-omr-agent.sh \
+  /tmp/rmw-multipath-enrollment/omr-agent.json
+```
+
+Enrollment limits which interfaces, peers, routes, ports and credentials the root service may use. The node file cannot expand that authority.
+
+## Network behavior
+
+The privileged manager treats physical connectivity, peer reachability, VPN establishment, usable paths, ROS delivery, and request/reply success as separate observations. Every observation has an acquisition time and expiry. Expired information is `STALE` or `UNKNOWN`.
+
+Interfaces are selected from administrator-enrolled candidates. Management paths stay excluded. The manager can add and remove links, degrade to one path, wait through total loss, and rejoin restored paths. Protocol-native failover is used where available. A displayed subflow or path alone is not treated as proof that payload bytes used that path.
+
+Configuration apply is transactional across generated files, routing, traffic control, backend state, and services. Failed apply attempts restore the last known configuration and report incomplete recovery explicitly.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| [`multipath`](multipath) | command-line entry point |
+| [`ros2_ws/src/rmw_multipath_cpp/`](ros2_ws/src/rmw_multipath_cpp/) | C++ RMW and Router core |
+| [`control/multipath/`](control/multipath/) | configuration, policy, Router runtime, OMR boundary and root services |
+| [`bringup/`](bringup/) | build, enrollment, OMR Server/Router provisioning, services, fault injection and evaluation launchers |
+| [`examples/`](examples/) | configuration examples |
+| [`tests/`](tests/) | unit tests (`python3 -m pytest`), two-PC verification, live and performance tests |
+| [`docs/`](docs/) | specifications, validation records, limitations and licenses |
+| [`patches/`](patches/) | third-party patch records |
+| `.deps/`, `build/`, `install/`, `log/`, `evidence/`, `state/` | generated locally; not tracked |
+
+## Tests
+
+```bash
+python3 -m pytest            # unit tests, no network changes
+./multipath verify           # control PC: two-PC functional, filtering, load and DSCP check
+```
+
+`verify` drives the robot PC over SSH and needs `sudo -n` (tcpdump and container counters) on both PCs while it runs.
+
+## Documentation
+
+See [`docs/README.md`](docs/README.md). [`docs/COMMUNICATION_SPEC_FOR_AI_20261208.md`](docs/COMMUNICATION_SPEC_FOR_AI_20261208.md) describes the current communication path in detail.
+
+## License
+
+Apache-2.0. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE) and [`docs/DEPENDENCIES.txt`](docs/DEPENDENCIES.txt).

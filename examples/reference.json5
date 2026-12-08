@@ -1,0 +1,121 @@
+// Complete schema-v3 reference.  Every section is optional: an empty file is
+// a valid single-PC setup, and `multipath init` / `multipath pair` write the
+// few values two PCs need (see simple-server.json5).  Values below are
+// examples; omitted fields are derived or defaulted by multipath.config.
+{
+  schema_version: 3,              // optional, default 3
+
+  node: {
+    id: "control",                 // [a-z][a-z0-9_-]*; default: host name
+    role: "server",                // "server" or "router"; required with peers
+    ros_domain_id: 0,               // default: ROS_DOMAIN_ID, else 0
+    logical_domain: 0,              // wire domain shared by the PCs; default ros_domain_id
+    // router_id: "0123456789abcdef", // optional fixed Zenoh Router id
+  },
+
+  peers: [{
+    id: "robot",
+    zenoh_id: "cd996a636a049b7cf64225fabb928f77", // optional: derived from id unless the
+                                   // peer sets node.router_id
+    certificate_common_name: "robot.example", // optional authenticated identity
+    addresses: ["192.0.2.10"],     // required only for static discovery
+    namespaces: ["/robot"],        // identity/documentation boundary
+    transports: ["mpquic", "mptcp"],
+    interfaces: "auto",            // or an allowlisted NIC-name array
+    // overlay_slot: 12,             // only to resolve a derived collision
+    // mpquic_udp_port: 41000,       // only to resolve a derived collision
+  }],
+
+  zenoh: {
+    local_socket: "auto",          // generated under XDG_RUNTIME_DIR
+    queries_default_timeout_ms: 600000,
+    shared_memory: false,           // upstream support is experimental
+    multicast_scouting: false,      // WAN discovery is handled by OMR
+  },
+
+  omr: {
+    role: "server",                // must equal node.role
+    interfaces: "auto",            // root enrollment still limits usable NICs
+    management_interfaces: [],      // always excluded from data paths
+    discovery: "static",           // "multicast" or "static"
+    overlay_ipv4: "10.248.0.0/15",
+    control_socket: "/run/rmw-multipath/omr.sock",
+    // server: {},                   // reserved for enrolled OMR metadata
+    // state_directory: "...",      // reserved; root service owns state
+    transports: {
+      mpquic: {
+        enabled: true,
+        scheduler: "wlb",
+        congestion_control: "bbr2",
+        reliable_compatibility: false,
+      },
+      mptcp: {
+        enabled: true,
+        scheduler: "default",
+        congestion_control: "cubic",
+        reliable_compatibility: false,
+      },
+    },
+  },
+
+  // Optional.  Without rules all ROS traffic of the logical domain crosses the
+  // WAN in one "default" class (unlisted: "allow"), as with rmw_zenoh.  With
+  // rules only the listed entities cross the WAN (unlisted: "deny").
+  communication: {
+    // unlisted: "deny",             // default: "allow" without rules, else "deny"
+    defaults: { class: "rpc" },
+    classes: {
+      rpc: {
+        priority: 1,                // Zenoh user priority 1 (highest) .. 7
+        reliability: "reliable",   // reliable, best_effort, or inherit
+        transport: "mpquic",       // mpquic or mptcp
+        express: true,
+        queue_size: 8,
+        timeout_ms: 10000,
+      },
+      telemetry: {
+        priority: 4,
+        reliability: "best_effort",
+        transport: "mpquic",
+        maximum_frequency_hz: 30,
+        bandwidth_limit_mbps: 20,
+        queue_size: 2,
+      },
+      reliable_bulk: {
+        priority: 6,
+        reliability: "reliable",
+        transport: "mptcp",
+        queue_size: 2,
+        allow_reliable_compatibility: false,
+      },
+    },
+    rules: [
+      { kind: "topic", name: "/robot/pose", type: "geometry_msgs/msg/PoseStamped",
+        class: "telemetry", from: "robot", to: "control", allow: true,
+        bidirectional: false },
+      { kind: "service", name: "/robot/reset", type: "std_srvs/srv/Trigger",
+        class: "rpc", from: "control", to: "robot", timeout_ms: 10000 },
+      // One Action rule expands to SendGoal, CancelGoal, GetResult, Feedback,
+      // and Status.  Its request/reply direction is retained automatically.
+      { kind: "action", name: "/robot/fibonacci",
+        type: "example_interfaces/action/Fibonacci", class: "rpc",
+        from: "control", to: "robot" },
+      { kind: "topic", name: "/robot/log", type: "std_msgs/msg/String",
+        class: "reliable_bulk", from: "robot", to: "control" },
+    ],
+  },
+
+  monitoring: {
+    enabled: true,
+    interval_seconds: 2,
+    history_database: "/var/lib/rmw-multipath/measurements.sqlite3",
+  },
+
+  // Secret material is referenced, never embedded in JSON5.
+  security: {
+    ca_file: "/etc/rmw-multipath/credentials/ca.crt",
+    certificate_file: "/etc/rmw-multipath/credentials/node.crt",
+    private_key_file: "/etc/rmw-multipath/credentials/node.key",
+    peer_state_directory: "/var/lib/rmw-multipath/peers",
+  },
+}

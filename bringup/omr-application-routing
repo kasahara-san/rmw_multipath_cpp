@@ -1,0 +1,127 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Installed root delegation supplies addresses/resources; stdin selects ports only.
+set -e
+. /usr/share/libubox/jshn.sh
+umask 077
+directory=/var/run/multipath-application
+mkdir -p "$directory"
+exec 9>"$directory/lock"
+flock -x 9
+# Root enrollment changes use the same lock while replacing the delegated
+# port set.  Requests that were already in flight must fail closed instead of
+# recreating rules from the previous enrollment between release and commit.
+[ ! -e "$directory/enrollment-maintenance" ] ||
+    [ "${RMW_MULTIPATH_ENROLLING:-}" = 1 ] || exit 4
+target=$(uci -q get multipath.application.destination)
+tun=$(uci -q get multipath.application.tun)
+input=$(uci -q get multipath.application.input_interface)
+approved=$(uci -q get multipath.application.ports)
+table=$(uci -q get multipath.application.route_table)
+priority=$(uci -q get multipath.application.rule_priority)
+mark=0x4d500001
+nat_label=multipath-application-nat-bypass
+valid=$(printf '%s\n' "$target" | awk -F. 'NF==4 && $0~/^[0-9.]+$/ && $1>=1 && $1<=223 && $1!=127 && !($1==169 && $2==254) && $2<=255 && $3<=255 && $4<=255 {print "yes"}')
+[ "$valid" = yes ] || exit 2
+for value in "$tun" "$input"; do
+    case "$value" in ''|*[!a-zA-Z0-9_.:-]*) exit 2;; esac
+    [ "${#value}" -le 15 ] || exit 2
+done
+for value in "$table" "$priority"; do
+    case "$value" in ''|*[!0-9]*) exit 2;; esac
+    [ "$value" -ge 2 ] && [ "$value" -le 30000 ] || exit 2
+done
+[ "$table" -ge 1000 ] || exit 2
+payload=$(cat)
+[ "${#payload}" -le 8192 ] || exit 2
+json_load "$payload"
+json_get_keys fields
+[ "$fields" = ports ] || exit 2
+json_select ports
+json_get_keys entries
+ports=''; count=0
+for entry in $entries; do
+    json_get_var port "$entry"
+    case "$port" in ''|*[!0-9]*) exit 2;; esac
+    [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || exit 2
+    case " $approved " in *" $port "*) ;; *) exit 2;; esac
+    case ",$ports," in *",$port,"*) exit 2;; esac
+    ports="${ports:+$ports,}$port"
+    count=$((count+1)); [ "$count" -le 64 ] || exit 2
+done
+owner="$target $tun $input $table $priority $approved"
+if [ -f "$directory/owner" ]; then
+    [ "$(cat "$directory/owner")" = "$owner" ] || exit 3
+else
+    ! nft list table ip multipath_application >/dev/null 2>&1 || exit 3
+    [ -z "$(ip -4 rule show priority "$priority")" ] || exit 3
+    [ -z "$(ip -N -4 route show table "$table" 2>/dev/null)" ] || exit 3
+    printf '%s\n' "$owner" > "$directory/owner"
+fi
+existing=$(ip -4 rule show priority "$priority" | awk '{$1="";sub(/^[ \t]+/,"");$1=$1;print}')
+[ -z "$existing" ] || [ "$existing" = "from all fwmark $mark lookup $table" ] || exit 3
+# Never flush another manager's table, even when its route uses our protocol ID.
+routes=$(ip -N -4 route show table "$table" 2>/dev/null || true)
+foreign=$(printf '%s\n' "$routes" | awk -v d="$tun" 'NF && !((($1=="unreachable" || $1=="7") && $2=="default" && /proto 187/ && /metric 32760/) || ($1=="default" && $2=="dev" && $3==d && /proto 187/)) {print}')
+[ -z "$foreign" ] || exit 3
+batch="$directory/nft.pending"
+: > "$batch"
+# Only our commented forward exceptions may be replaced.
+nft -a list chain inet fw4 forward | sed -n '/comment "multipath-application-forward"/s/.*# handle \([0-9][0-9]*\).*/\1/p' > "$directory/handles"
+if [ "$count" -eq 0 ]; then
+    while read -r handle; do echo "delete rule inet fw4 forward handle $handle" >> "$batch"; done < "$directory/handles"
+    if nft list table ip multipath_application >/dev/null 2>&1; then
+        echo 'delete table ip multipath_application' >> "$batch"
+    fi
+    [ ! -s "$batch" ] || nft -f "$batch"
+    if iptables -t nat -C PREROUTING -d "$target/32" -m mark --mark "$mark" -m comment --comment "$nat_label" -j ACCEPT 2>/dev/null; then
+        iptables -t nat -D PREROUTING -d "$target/32" -m mark --mark "$mark" -m comment --comment "$nat_label" -j ACCEPT
+    fi
+    [ -z "$existing" ] || ip -4 rule del priority "$priority" fwmark "$mark" table "$table"
+    [ -z "$routes" ] || ip -4 route flush table "$table" proto 187
+    rm -f "$directory/signature"
+    printf '{"ok":true,"state":"RELEASED","ports":0}\n'
+    exit 0
+fi
+# The shared VPN carries these marked flows, including reliable TCP. Older
+# OMR redirects must not steal them into a legacy Shadowsocks socket.
+iptables -t nat -C PREROUTING -d "$target/32" -m mark --mark "$mark" -m comment --comment "$nat_label" -j ACCEPT 2>/dev/null ||
+    iptables -t nat -I PREROUTING 1 -d "$target/32" -m mark --mark "$mark" -m comment --comment "$nat_label" -j ACCEPT
+# A terminal fallback prevents the tunnel's absence from leaking onto a WAN.
+ip -4 route replace unreachable default table "$table" metric 32760 proto 187
+address=$(ip -o -4 address show dev "$tun" 2>/dev/null | awk 'NR==1{split($4,a,"/");print a[1]}')
+index=$(ip -o link show dev "$tun" 2>/dev/null | awk -F: 'NR==1{gsub(/ /,"",$1);print $1}')
+ready=false
+if [ -n "$address" ]; then
+    ip -4 route replace default table "$table" dev "$tun" src "$address" proto 187
+    ready=true
+else
+    ip -4 route del default table "$table" dev "$tun" proto 187 2>/dev/null || true
+fi
+[ -n "$existing" ] || ip -4 rule add priority "$priority" fwmark "$mark" table "$table"
+signature="$ports $index $address"
+if [ "$(cat "$directory/signature" 2>/dev/null || true)" != "$signature" ] ||
+        ! nft list table ip multipath_application >/dev/null 2>&1 ||
+        [ ! -s "$directory/handles" ]; then
+    if nft list table ip multipath_application >/dev/null 2>&1; then
+        echo 'delete table ip multipath_application' >> "$batch"
+    fi
+    cat >> "$batch" <<EOF
+add table ip multipath_application
+add chain ip multipath_application prerouting { type filter hook prerouting priority -160; policy accept; }
+add chain ip multipath_application output { type route hook output priority -160; policy accept; }
+add chain ip multipath_application postrouting { type nat hook postrouting priority 99; policy accept; }
+add rule ip multipath_application prerouting iifname "$input" ip daddr $target meta l4proto { tcp, udp } th dport { $ports } counter meta mark set $mark
+add rule ip multipath_application output ip daddr $target meta l4proto { tcp, udp } th dport { $ports } counter meta mark set $mark
+add rule ip multipath_application postrouting oifname "$tun" ip daddr $target meta l4proto { tcp, udp } th dport { $ports } counter masquerade
+EOF
+    while read -r handle; do echo "delete rule inet fw4 forward handle $handle" >> "$batch"; done < "$directory/handles"
+    echo "insert rule inet fw4 forward iifname \"$input\" oifname \"$tun\" ip daddr $target meta l4proto { tcp, udp } th dport { $ports } counter accept comment \"multipath-application-forward\"" >> "$batch"
+    nft -c -f "$batch"
+    nft -f "$batch"
+    printf '%s\n' "$signature" > "$directory/signature"
+fi
+vpn_pid=$(ubus call service list '{"name":"multipath-mqvpn"}' | jsonfilter -e '@["multipath-mqvpn"].instances.shared.pid')
+case "$vpn_pid" in ''|*[!0-9]*) vpn_pid=0;; esac
+addresses=''; [ -z "$address" ] || addresses="\"$address\""
+printf '{"ok":true,"state":"APPLICATION_ROUTES_APPLIED","ports":%s,"tunnel_address_present":%s,"delivery":"UNMEASURED","tunnel_generation":{"ifindex":%s,"ipv4":[%s],"connections":["process-%s"]}}\n' "$count" "$ready" "${index:-0}" "$addresses" "$vpn_pid"

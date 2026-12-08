@@ -1,0 +1,93 @@
+--- a/zenoh/src/api/session.rs
++++ b/zenoh/src/api/session.rs
+@@ -1478,6 +1478,90 @@
+             runtime.start().await?;
+             Ok(session)
+         })
++    }
++
++    /// Schedule native WAN link recovery without blocking the management socket.
++    /// Priority zero rebuilds the WAN peer transport, replaying graph/query
++    /// declarations after loss of its ordered control channel. Local Unix
++    /// transports remain connected. Other priorities recover only that class.
++    #[doc(hidden)]
++    pub fn multipath_close_priority_links(&self, value: u8) -> ZResult<usize> {
++        if value > 7 {return Err("invalid multipath priority".into());}
++        let priority = zenoh_protocol::core::Priority::try_from(value).unwrap();
++        let runtime = self.runtime().static_runtime().ok_or("session has no static runtime")?;
++        let mut scheduled = 0;
++        for transport in runtime.manager().get_transports_unicast_blocking() {
++            let links = transport.get_links()?;
++            if value == 0 && links.iter().any(|link| matches!(link.dst.protocol().as_str(), "tcp" | "udp")) {
++                scheduled += links.len();
++                zenoh_runtime::ZRuntime::Application.spawn(async move {
++                    if let Err(error) = transport.close().await {tracing::warn!("Multipath WAN peer recovery failed: {}", error);}
++                });
++                continue;
++            }
++            let selected: Vec<_> = links.into_iter().filter(|link| {
++                matches!(link.dst.protocol().as_str(), "tcp" | "udp") &&
++                link.priorities.as_ref().is_some_and(|range| range.contains(&priority))
++            }).collect();
++            scheduled += selected.len();
++            if !selected.is_empty() {
++                zenoh_runtime::ZRuntime::Application.spawn(async move {
++                    for link in selected {
++                        // Associated links and native timeout removal can
++                        // invalidate a snapshot while it is being processed.
++                        if !transport.get_links().unwrap_or_default().contains(&link) {continue;}
++                        let result = transport.close_link(link.clone()).await;
++                        if result.is_err() && transport.get_links().unwrap_or_default().contains(&link) {
++                            tracing::warn!("Multipath class link recovery failed: {}", result.unwrap_err());
++                        }
++                    }
++                });
++            }
++        }
++        Ok(scheduled)
++    }
++
++    /// Restart the configured WAN endpoint connector tasks even when no
++    /// transport currently exists. Local/listen endpoints are excluded.
++    #[doc(hidden)]
++    pub fn multipath_retry_wan_endpoints(&self) -> ZResult<usize> {
++        use zenoh_config::ModeDependent;
++        static WAN_RETRY_ACTIVE: std::sync::atomic::AtomicBool =
++            std::sync::atomic::AtomicBool::new(false);
++        let runtime = self.runtime().static_runtime().ok_or("session has no static runtime")?.clone();
++        let groups = {
++            let config = runtime.config().lock();
++            config.connect().endpoints().get(runtime.whatami()).unwrap_or(&vec![]).clone()
++        };
++        let mut endpoints = Vec::new();
++        for group in groups {endpoints.extend(group.flatten());}
++        endpoints.retain(|endpoint| matches!(endpoint.protocol().as_str(), "tcp" | "udp"));
++        // A recovery monitor can sample the same incomplete transport several
++        // times before an endpoint's native retry period expires.  Starting a
++        // new infinite connector on every sample creates duplicate links and
++        // can fill max_links before the missing classes reconnect.  Exclude
++        // exact connected locators and allow one outstanding recovery job per
++        // Router process.  The job clears the gate only after every scheduled
++        // endpoint has connected (or the runtime is cancelled).
++        let connected = runtime.manager().get_transports_unicast_blocking().into_iter()
++            .flat_map(|transport| transport.get_links().unwrap_or_default())
++            .map(|link| link.dst.to_string()).collect::<std::collections::HashSet<_>>();
++        endpoints.retain(|endpoint| !connected.contains(&endpoint.to_locator().to_string()));
++        let scheduled = endpoints.len();
++        if scheduled > 0 && WAN_RETRY_ACTIVE.compare_exchange(false, true,
++                std::sync::atomic::Ordering::AcqRel,
++                std::sync::atomic::Ordering::Acquire).is_ok() {
++            let executor = runtime.clone();
++            runtime.spawn(async move {
++                if let Err(error) = executor.peers_connector_retry(endpoints, false).await {
++                    tracing::warn!("Multipath configured WAN endpoint retry failed: {}", error);
++                }
++                WAN_RETRY_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
++            });
++        } else if scheduled > 0 {
++            return Ok(0);
++        }
++        Ok(scheduled)
+     }
+ 
+     pub(crate) fn runtime(&self) -> &GenericRuntime {

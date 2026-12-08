@@ -1,0 +1,21 @@
+[Unit]
+Description=rmw_multipath root-enrolled OpenMPTCProuter control service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/rmw-multipath-omr --enrollment /etc/rmw-multipath/omr-agent.json --socket /run/rmw-multipath/omr.sock --state /var/lib/rmw-multipath
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=rmw-multipath
+StateDirectory=rmw-multipath
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/rmw-multipath /var/lib/rmw-multipath
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

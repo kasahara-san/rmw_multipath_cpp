@@ -1,0 +1,8 @@
+{
+  "commit": "4f8409bc0be15c54c6408f15647d4bb033c52da4",
+  "repository": "https://github.com/eclipse-zenoh/zenoh",
+  "files": {
+    "io/zenoh-transport/src/common/pipeline.rs": "e79554069f5dd430092b8df1a06ca5fef9548d965489bc79b57d6210354cc628",
+    "io/zenoh-transport/src/unicast/universal/tx.rs": "d6f6c602304e75b117f3030c535e78abdc0ca3c04a24020bd2f48fc3b740ab01"
+  }
+}

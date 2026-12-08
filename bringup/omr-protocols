@@ -1,0 +1,122 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Only common selectors cross stdin. Credentials and executable paths stay in
+# root enrollment. Changes may restart the shared VPN or class proxies.
+set -e
+. /usr/share/libubox/jshn.sh
+umask 077
+[ "$(uci -q get multipath.protocol_control.enabled)" = 1 ] || exit 2
+runtime=/var/run/multipath-protocols
+mkdir -p "$runtime"
+exec 9>"$runtime/lock"
+flock -x 9
+payload=$(cat)
+[ "${#payload}" -le 2048 ] || exit 2
+json_load "$payload"; json_get_keys fields; json_get_var operation operation
+case "$operation" in capabilities|apply) ;; *) exit 2;; esac
+for field in $fields; do case "$field" in operation|protocols|expected) ;; *) exit 2;; esac; done
+[ "$operation" != capabilities ] || [ "$fields" = operation ] || exit 2
+help=$(/usr/libexec/rmw-multipath/mqvpn-launch --help 2>&1 || true)
+quic_schedulers=$(printf '%s\n' "$help" | awk '/--scheduler / {print $2;exit}' | tr '|' ' ')
+quic_controls=$(printf '%s\n' "$help" | awk '/--cc / {print $2;exit}' | tr '|' ' ')
+tcp_schedulers=$(cat /proc/sys/net/mptcp/available_schedulers)
+tcp_controls=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control)
+old_tcp_scheduler=$(cat /proc/sys/net/mptcp/scheduler)
+old_tcp_control=$(cat /proc/sys/net/ipv4/tcp_congestion_control)
+old_quic_scheduler=$(uci -q get multipath_mqvpn.multipath.scheduler)
+old_quic_control=$(uci -q get multipath_mqvpn.multipath.cc || true)
+# The pinned native binary advertises bbr2 as its default. Never invent a
+# scheduler that the running binary/kernel has not advertised.
+[ -n "$old_quic_control" ] || old_quic_control=bbr2
+contains() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }
+for choices in "$tcp_schedulers" "$tcp_controls" "$quic_schedulers" "$quic_controls"; do
+    [ -n "$choices" ] || exit 2
+    case "$choices" in *[!a-z0-9_\ ]*) exit 2;; esac
+done
+changed=0
+if [ "$operation" = apply ]; then
+    json_get_type expected_type expected || expected_type=''
+    if [ "$expected_type" = object ]; then
+        json_select expected
+        json_select mptcp; json_get_var scheduler scheduler; json_get_var control congestion_control; json_select ..
+        [ "$scheduler:$control" = "$old_tcp_scheduler:$old_tcp_control" ] || exit 4
+        json_select mpquic; json_get_var scheduler scheduler; json_get_var control congestion_control; json_select ..
+        [ "$scheduler:$control" = "$old_quic_scheduler:$old_quic_control" ] || exit 4
+        json_select ..
+    fi
+    json_select protocols; json_get_keys protocols
+    [ "$(printf '%s\n' $protocols | sort | tr '\n' ' ')" = 'mpquic mptcp ' ] || exit 2
+    for protocol in mptcp mpquic; do
+        json_select "$protocol"; json_get_keys keys
+        [ "$(printf '%s\n' $keys | sort | tr '\n' ' ')" = 'congestion_control scheduler ' ] || exit 2
+        json_get_var scheduler scheduler; json_get_var control congestion_control
+        for value in "$scheduler" "$control"; do
+            case "$value" in ''|*[!a-z0-9_]*) exit 2;; esac
+            [ "${#value}" -le 32 ] || exit 2
+        done
+        if [ "$protocol" = mptcp ]; then
+            contains "$tcp_schedulers" "$scheduler"; contains "$tcp_controls" "$control"
+            tcp_scheduler=$scheduler; tcp_control=$control
+        else
+            contains "$quic_schedulers" "$scheduler"; contains "$quic_controls" "$control"
+            quic_scheduler=$scheduler; quic_control=$control
+        fi
+        json_select ..
+    done
+    tcp_changed=0; quic_changed=0
+    [ "$tcp_scheduler:$tcp_control" = "$old_tcp_scheduler:$old_tcp_control" ] || tcp_changed=1
+    [ "$quic_scheduler:$quic_control" = "$old_quic_scheduler:$old_quic_control" ] || quic_changed=1
+    if [ "$tcp_changed:$quic_changed" != 0:0 ]; then
+        uci export multipath_mqvpn > "$runtime/before.uci"
+        rollback() {
+            trap - EXIT
+            set +e
+            failed=0
+            uci import multipath_mqvpn < "$runtime/before.uci" || failed=1
+            uci commit multipath_mqvpn || failed=1
+            sysctl -q -w "net.mptcp.scheduler=$old_tcp_scheduler" "net.ipv4.tcp_congestion_control=$old_tcp_control" || failed=1
+            if [ "$quic_changed" != 0 ]; then /etc/init.d/multipath-mqvpn restart || failed=1; fi
+            if [ "$tcp_changed" != 0 ]; then /etc/init.d/multipath-class-proxies reload || failed=1; fi
+            if [ "$failed" = 0 ]; then echo ROLLED_BACK; else echo ROLLBACK_FAILED; fi > "$runtime/transaction"
+        }
+        echo APPLYING > "$runtime/transaction"
+        trap rollback EXIT
+        sysctl -q -w "net.mptcp.scheduler=$tcp_scheduler" "net.ipv4.tcp_congestion_control=$tcp_control"
+        uci set "multipath_mqvpn.multipath.scheduler=$quic_scheduler"
+        uci set "multipath_mqvpn.multipath.cc=$quic_control"
+        uci commit multipath_mqvpn
+        [ "$quic_changed" = 0 ] || /etc/init.d/multipath-mqvpn restart
+        [ "$tcp_changed" = 0 ] || /etc/init.d/multipath-class-proxies reload
+        if [ "$quic_changed" != 0 ]; then
+            running=''; tries=0
+            while [ "$tries" -lt 10 ]; do
+                running=$(ubus call service list '{"name":"multipath-mqvpn"}' | jsonfilter -e '@["multipath-mqvpn"].instances.shared.running')
+                [ "$running" != true ] || break
+                tries=$((tries+1)); sleep 1
+            done
+            [ "$running" = true ]
+        fi
+        [ "$(cat /proc/sys/net/mptcp/scheduler)" = "$tcp_scheduler" ]
+        [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" = "$tcp_control" ]
+        old_tcp_scheduler=$tcp_scheduler; old_tcp_control=$tcp_control
+        old_quic_scheduler=$quic_scheduler; old_quic_control=$quic_control
+        echo COMMITTED > "$runtime/transaction"
+        trap - EXIT
+        changed=1
+    fi
+fi
+json_init; json_add_boolean ok 1; json_add_boolean changed "$changed"
+for protocol in mptcp mpquic; do
+    if [ "$protocol" = mptcp ]; then schedulers=$tcp_schedulers; controls=$tcp_controls
+    else schedulers=$quic_schedulers; controls=$quic_controls; fi
+    json_add_object "$protocol"; json_add_string status FRESH
+    json_add_array schedulers; for value in $schedulers; do json_add_string '' "$value"; done; json_close_array
+    json_add_array congestion_controls; for value in $controls; do json_add_string '' "$value"; done; json_close_array
+    json_close_object
+done
+json_add_object selected
+json_add_object mptcp; json_add_string scheduler "$old_tcp_scheduler"; json_add_string congestion_control "$old_tcp_control"; json_close_object
+json_add_object mpquic; json_add_string scheduler "$old_quic_scheduler"; json_add_string congestion_control "$old_quic_control"; json_close_object
+json_close_object
+json_add_string delivery UNMEASURED
+json_dump

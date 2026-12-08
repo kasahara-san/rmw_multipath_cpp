@@ -1,0 +1,45 @@
+// Physical two-PC validation profile. Hardware names live only in this example.
+{
+  schema_version: 3,
+  node: {
+    id: "letnote-control", role: "server", ros_domain_id: 242, logical_domain: 4242,
+    router_id: "5fba7d145c4c9fb7d63853f8ba36fd01",
+  },
+  peers: [{
+    id: "letnote-robot", zenoh_id: "ae2804d46b1d48f69534e9e0143748b6",
+    addresses: ["192.168.50.10", "192.168.51.10", "192.168.62.10"],
+    application_address: "10.200.0.1",
+    transports: ["mpquic", "mptcp"], interfaces: ["br-rmw-omrs"],
+  }],
+  omr: {
+    role: "server",
+    application_address: "10.249.0.1",
+    // Wi-Fi 1, Wi-Fi 2, Rajant and the university routed/public ingress.
+    interfaces: ["wlx020000000a01", "wlx020000000a02", "enp0s31f6", "wlp0s20f3"],
+    management_interfaces: [], discovery: "static",
+    transports: {
+      mpquic: { enabled: true, scheduler: "wlb", congestion_control: "bbr2" },
+      mptcp: { enabled: true, scheduler: "default", congestion_control: "cubic" },
+    },
+  },
+  communication: {
+    classes: {
+      command: { priority: 1, reliability: "reliable", transport: "mpquic", queue_size: 8 },
+      state: { priority: 3, reliability: "best_effort", transport: "mpquic", maximum_frequency_hz: 30 },
+      // Same ROS reliability/priority as command, but a distinct WAN protocol.
+      // This makes MPQUIC and MPTCP directly distinguishable in packet evidence.
+      history: { priority: 1, reliability: "reliable", transport: "mptcp" },
+    },
+    rules: [
+      { kind: "topic", name: "/multipath_test/best_effort", type: "std_msgs/msg/String",
+        class: "state", from: "letnote-robot", to: "letnote-control" },
+      { kind: "topic", name: "/multipath_test/latched", type: "std_msgs/msg/String",
+        class: "history", from: "letnote-robot", to: "letnote-control" },
+      { kind: "service", name: "/multipath_test/add", type: "example_interfaces/srv/AddTwoInts",
+        class: "command", from: "letnote-control", to: "letnote-robot" },
+      { kind: "action", name: "/multipath_test/fibonacci", type: "example_interfaces/action/Fibonacci",
+        class: "command", from: "letnote-control", to: "letnote-robot" },
+    ],
+  },
+  monitoring: { enabled: true, interval_seconds: 2 },
+}

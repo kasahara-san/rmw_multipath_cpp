@@ -1,0 +1,116 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Root-enrolled host helper supplies certificate-verified paths on stdin.
+# A short nftables lease fails closed if that host helper disappears.
+set -e
+. /usr/share/libubox/jshn.sh
+payload=$(cat)
+[ "${#payload}" -le 16384 ] || exit 2
+directory=/var/run/multipath-peer-paths
+umask 077
+mkdir -p "$directory"
+pending="$directory/endpoints.pending"
+rules="$directory/firewall.pending"
+json_load "$payload"
+json_select paths
+json_get_keys entries
+count=0
+devices=''; elements=''; tcp_elements=''; nat_elements=''
+enrolled_port=$(uci -q get multipath.peer_admission.udp_port)
+case "$enrolled_port" in ''|*[!0-9]*) exit 2;; esac
+[ "$enrolled_port" -ge 1024 ] && [ "$enrolled_port" -le 65535 ] || exit 2
+tcp_port=$(uci -q get multipath.peer_admission.tcp_port || true)
+if [ -n "$tcp_port" ]; then
+    case "$tcp_port" in *[!0-9]*) exit 2;; esac
+    [ "$tcp_port" -ge 1024 ] && [ "$tcp_port" -le 65535 ] || exit 2
+fi
+printf '{"paths":[' > "$pending"
+for entry in $entries; do
+    count=$((count+1)); [ "$count" -le 8 ] || exit 2
+    json_select "$entry"
+    json_get_var iface interface
+    json_get_var address address
+    json_get_var port port
+    json_get_var resource resource_id
+    json_get_var provider provider
+    case "$iface" in ''|*[!a-zA-Z0-9_.:-]*) exit 2;; esac
+    [ "${#iface}" -le 15 ] || exit 2
+    case "$resource" in mp??????????) ;; *) exit 2;; esac
+    case "$resource" in *[!mpa-f0-9]*) exit 2;; esac
+    enrolled=$(uci -q get "multipath.$resource.mac")
+    [ -n "$enrolled" ] && [ "$(cat "/sys/class/net/$iface/address")" = "$enrolled" ] || exit 2
+    case "$port" in ''|*[!0-9]*) exit 2;; esac
+    [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || exit 2
+    [ "$port" = "$enrolled_port" ] || exit 2
+    case "$provider" in
+      omr_routed_server)
+        valid=$(printf '%s\n' "$address" | awk -F. 'NF==4 && $1>=1 && $1<=223 && $1!=10 && !($1==127) && !($1==169&&$2==254) && !($1==172&&$2>=16&&$2<=31) && !($1==192&&$2==168) {print "yes"}')
+        ;;
+      omr_server_namespace|'')
+        valid=$(printf '%s\n' "$address" | awk -F. '$0~/^169[.]254[.][0-9]+[.][0-9]+$/ && $3>=1 && $3<=254 && $4>=0 && $4<=255 {print "yes"}')
+        ;;
+      *) exit 2;;
+    esac
+    [ "$valid" = yes ] || exit 2
+    [ "$count" = 1 ] || printf ',' >> "$pending"
+    printf '{"interface":"%s","address":"%s","port":%s}' "$iface" "$address" "$port" >> "$pending"
+    devices="${devices:+$devices, }\"$iface\""
+    elements="${elements:+$elements, }\"$iface\" . $address . $port timeout 10s"
+    [ -z "$tcp_port" ] || tcp_elements="${tcp_elements:+$tcp_elements, }\"$iface\" . $address . $tcp_port timeout 10s"
+    nat_elements="${nat_elements:+$nat_elements, }\"$iface\" . $address"
+    json_select ..
+done
+printf ']}\n' >> "$pending"
+# Existing configured paths remain protected even after their candidate expires.
+all_devices=''
+for section in $(uci -q show multipath | sed -n 's/^multipath\.\([^.=]*\)=l2_path$/\1/p'); do
+    enrolled=$(uci -q get "multipath.$section.mac")
+    for path in /sys/class/net/*/address; do
+        [ "$(cat "$path")" = "$enrolled" ] || continue
+        dev=${path%/address};dev=${dev##*/}
+        all_devices="${all_devices:+$all_devices, }\"$dev\""
+    done
+done
+[ -n "$all_devices" ] || exit 2
+if ! nft list table inet multipath_peer_auto >/dev/null 2>&1; then
+    nft -f - <<EOF
+add table inet multipath_peer_auto
+add set inet multipath_peer_auto allowed { type ifname . ipv4_addr . inet_service; flags timeout; timeout 10s; }
+add chain inet multipath_peer_auto output { type filter hook output priority -10; policy accept; }
+EOF
+fi
+if ! nft list set inet multipath_peer_auto allowed_tcp >/dev/null 2>&1; then
+    nft 'add set inet multipath_peer_auto allowed_tcp { type ifname . ipv4_addr . inet_service; flags timeout; timeout 10s; }'
+fi
+{
+    # OMR's WAN zone masquerades even a directly attached RFC3927 peer when
+    # an old DHCP/static address remains on the physical NIC.  That changes
+    # the authenticated source identity.  A narrow first srcnat rule keeps
+    # only the admitted (interface, peer /32) pairs un-NATed.
+    nft -a list chain inet fw4 srcnat | sed -n '/comment "multipath-peer-nat-bypass"/s/.*# handle \([0-9][0-9]*\).*/delete rule inet fw4 srcnat handle \1/p'
+    [ -z "$nat_elements" ] || echo "insert rule inet fw4 srcnat oifname . ip daddr { $nat_elements } counter accept comment \"multipath-peer-nat-bypass\""
+    echo 'flush chain inet multipath_peer_auto output'
+    echo 'flush set inet multipath_peer_auto allowed'
+    echo 'flush set inet multipath_peer_auto allowed_tcp'
+    [ -z "$elements" ] || echo "add element inet multipath_peer_auto allowed { $elements }"
+    echo 'add rule inet multipath_peer_auto output oifname . ip daddr . udp dport @allowed accept'
+    # Only this owned shared tunnel's UDP port is governed by the lease.
+    echo "add rule inet multipath_peer_auto output oifname { $all_devices } udp dport $enrolled_port drop"
+    if [ -n "$tcp_port" ]; then
+        [ -z "$tcp_elements" ] || echo "add element inet multipath_peer_auto allowed_tcp { $tcp_elements }"
+        echo 'add rule inet multipath_peer_auto output oifname . ip daddr . tcp dport @allowed_tcp accept'
+        echo "add rule inet multipath_peer_auto output oifname { $all_devices } tcp dport $tcp_port drop"
+    fi
+} > "$rules"
+nft -f "$rules"
+changed=0
+if ! cmp -s "$pending" /etc/multipath/mqvpn-paths.json; then
+    changed=1
+    # The native Linux admission poll now adds/removes slots itself. Toggling
+    # the physical interface here would also disrupt unrelated MPTCP flows.
+    mv "$pending" /etc/multipath/mqvpn-paths.json
+    chmod 0600 /etc/multipath/mqvpn-paths.json
+else
+    rm -f "$pending"
+fi
+printf '{"configured_paths":%s,"changed":%s,"lease_seconds":10,"native_vpn_validation":"UNMEASURED"}\n' "$count" "$changed"

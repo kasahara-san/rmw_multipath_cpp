@@ -1,0 +1,114 @@
+--- a/io/zenoh-transport/src/unicast/universal/tx.rs
++++ b/io/zenoh-transport/src/unicast/universal/tx.rs
+@@ -68,6 +68,22 @@
+         );
+ 
+         match_.full.or(match_.partial).or(match_.any)
++    }
++
++    /// Multipath opt-in: never move a message to another priority class.
++    /// Unrestricted local links retain upstream behavior. Reliable-WAN
++    /// compatibility is explicit for selected priorities (e.g. MPTCP).
++    fn select_guarded(
++        elements: impl Iterator<Item = (Reliability, Option<PriorityRange>)>,
++        reliability: Reliability,
++        priority: Priority,
++        reliable_compatibility: bool,
++    ) -> Option<usize> {
++        elements.enumerate().filter_map(|(i, (r, ps))| {
++            if ps.as_ref().is_some_and(|ps| !ps.contains(&priority)) {return None;}
++            if r != reliability && ps.is_some() && !reliable_compatibility {return None;}
++            Some(((r != reliability) as u8, ps.as_ref().map_or(8, |ps| ps.len()), i))
++        }).min().map(|(_, _, i)| i)
+     }
+ 
+     fn handle_push_result(
+@@ -111,8 +127,17 @@
+             .read()
+             .expect("reading `TransportUnicastUniversal::links` should not fail");
+ 
+-        let Some(transport_link_index) = Self::select(
+-            transport_links.get_links().iter().map(|tl| {
++        static GUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        static COMPATIBLE: std::sync::OnceLock<[bool; 8]> = std::sync::OnceLock::new();
++        let guarded = *GUARDED.get_or_init(|| std::env::var("RMW_MULTIPATH_STRICT_LINKS").is_ok_and(|v| v == "1"));
++        let compatible = COMPATIBLE.get_or_init(|| {
++            let mut result = [false; 8];
++            for value in std::env::var("RMW_MULTIPATH_RELIABLE_COMPAT_PRIORITIES").unwrap_or_default().split(',') {
++                if let Ok(p) = value.parse::<usize>() {if p < 8 {result[p] = true;}}
++            }
++            result
++        });
++        let elements: Vec<_> = transport_links.get_links().iter().map(|tl| {
+                 (
+                     tl.link
+                         .config
+@@ -120,12 +145,31 @@
+                         .unwrap_or(Reliability::from(tl.link.link.is_reliable())),
+                     tl.link.config.priorities.clone(),
+                 )
+-            }),
+-            Reliability::from(msg.is_reliable()),
+-            msg.priority(),
+-        ) else {
++            }).collect();
++        // Routing declarations are ordered state. With per-class sequence
++        // spaces they must all use the one reliable control link; spreading
++        // them over class links can deliver a resource/token declaration
++        // before its routing-context declaration and corrupt the ROS graph.
++        let data_message = matches!(&msg.body,
++            zenoh_protocol::network::NetworkBodyMut::Push(_) |
++            zenoh_protocol::network::NetworkBodyMut::Request(_) |
++            zenoh_protocol::network::NetworkBodyMut::Response(_));
++        // ResponseFinal has no payload or key expression. It closes Router
++        // query state and therefore uses the same ordered reliable control
++        // link as declarations, independently of the payload class.
++        let selection = if guarded && data_message {
++            Self::select_guarded(elements.iter().cloned(), Reliability::from(msg.is_reliable()), msg.priority(), compatible[msg.priority() as usize])
++        } else if guarded {
++            Self::select_guarded(elements.iter().cloned(), Reliability::Reliable,
++                    Priority::Control, false)
++                .or_else(|| Self::select(elements.iter().cloned(),
++                    Reliability::from(msg.is_reliable()), msg.priority()))
++        } else {
++            Self::select(elements.iter().cloned(), Reliability::from(msg.is_reliable()), msg.priority())
++        };
++        let Some(transport_link_index) = selection else {
+             tracing::trace!(
+-                "Message dropped because the transport has no links: {}",
++                "Message dropped because the transport has no eligible priority/reliability link: {}",
+                 msg
+             );
+             // No Link found
+@@ -286,4 +330,31 @@
+         );
+         assert_eq!(selection, Some(0));
+     }
++    #[test]
++    fn multipath_guard_does_not_fall_back_to_another_class() {
++        let candidates = [(Reliability::Reliable, Some(priority_range!(0, 1))),
++            (Reliability::BestEffort, Some(priority_range!(7, 7)))];
++        assert_eq!(TransportUnicastUniversal::select_guarded(candidates.into_iter(), Reliability::BestEffort, Priority::try_from(2).unwrap(), false), None);
++    }
++    #[test]
++    fn multipath_guard_does_not_silently_reliabilize_datagrams() {
++        assert_eq!(TransportUnicastUniversal::select_guarded([(Reliability::Reliable, Some(priority_range!(2, 4)))].into_iter(), Reliability::BestEffort, Priority::try_from(2).unwrap(), false), None);
++    }
++    #[test]
++    fn multipath_guard_explicit_mptcp_compatibility() {
++        assert_eq!(TransportUnicastUniversal::select_guarded([(Reliability::Reliable, Some(priority_range!(2, 4)))].into_iter(), Reliability::BestEffort, Priority::try_from(2).unwrap(), true), Some(0));
++    }
++    #[test]
++    fn multipath_guard_unrestricted_local_link_is_unchanged() {
++        assert_eq!(TransportUnicastUniversal::select_guarded([(Reliability::Reliable, None)].into_iter(), Reliability::BestEffort, Priority::try_from(2).unwrap(), false), Some(0));
++    }
++    #[test]
++    fn multipath_protocol_metadata_has_one_ordered_control_link() {
++        let candidates = [(Reliability::BestEffort, Some(priority_range!(7, 7))),
++            (Reliability::Reliable, Some(priority_range!(0, 1))),
++            (Reliability::Reliable, Some(priority_range!(5, 5)))];
++        assert_eq!(TransportUnicastUniversal::select_guarded(candidates.into_iter(),
++            Reliability::Reliable, Priority::Control, false), Some(1));
++    }
++
+ }
