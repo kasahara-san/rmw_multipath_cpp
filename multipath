@@ -25,7 +25,7 @@ Then use ROS as with any RMW:
 
 Other commands:
   install                         build the RMW in the local workspace
-  init [--id ID] [--role ROLE]    (re)create ~/.config/rmw_multipath/node.json5
+  init [--id ID] [--role ROLE]    (re)create config/node.json5 in this repository
   start [CONFIG]                  run the Router in the foreground
   stop                            stop the Router owned by this user
   status [CONFIG]                 show Router and network backend status
@@ -36,7 +36,8 @@ Other commands:
   docs                            print the documentation index
   help                            show this help
 
-CONFIG defaults to RMW_MULTIPATH_CONFIG_FILE, ~/.config/rmw_multipath/node.json5,
+CONFIG defaults to RMW_MULTIPATH_CONFIG_FILE, config/node.json5 in this repository,
+~/.config/rmw_multipath/node.json5,
 then /etc/rmw-multipath/node.json5.
 EOF
 }

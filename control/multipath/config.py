@@ -39,9 +39,40 @@ ROS_NAME = re.compile(r"/(?:[A-Za-z_][A-Za-z0-9_]*)(?:/[A-Za-z_][A-Za-z0-9_]*)*\
 ROS_TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]*/(?:msg|srv|action)/[A-Za-z][A-Za-z0-9_]*\Z")
 
 
+def repository_root():
+    """Root of the rmw_multipath_cpp checkout this package was built from.
+
+    RMW_MULTIPATH_REPOSITORY overrides it.  An installed package reads the
+    path recorded at build time; the source tree finds itself.
+    """
+    override = os.environ.get("RMW_MULTIPATH_REPOSITORY")
+    if override:
+        return Path(override).expanduser()
+    try:
+        from ._source import SOURCE_ROOT
+        return Path(SOURCE_ROOT)
+    except ImportError:
+        pass
+    root = Path(__file__).resolve().parents[2]
+    if (root / "control" / "multipath").is_dir() and (root / "multipath").is_file():
+        return root
+    return None
+
+
+def repository_config_path():
+    """Default node file: <repository>/config/node.json5 (ignored by Git)."""
+    root = repository_root()
+    return root / "config" / "node.json5" if root else None
+
+
 def user_config_path():
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "rmw_multipath" / "node.json5"
+
+
+def default_config_path():
+    """Where `multipath init` writes when no output is given."""
+    return repository_config_path() or user_config_path()
 
 
 SYSTEM_CONFIG_PATH = Path("/etc/rmw-multipath/node.json5")
@@ -50,8 +81,10 @@ SYSTEM_CONFIG_PATH = Path("/etc/rmw-multipath/node.json5")
 def config_search_paths():
     """Configuration lookup order shared with the C++ RMW (default_runtime.cpp)."""
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    repository = repository_config_path()
     return [
-        user_config_path(),
+        *([repository] if repository else []),
+        user_config_path(),                             # earlier default, still read
         Path(base) / "rmw_multipath" / "config.yaml",  # earlier name, still read
         SYSTEM_CONFIG_PATH,
         Path("/etc/ros/multipath/config.yaml"),        # earlier name, still read

@@ -6,7 +6,7 @@
 #   source install/setup.bash
 #   export RMW_IMPLEMENTATION=rmw_multipath_cpp
 #
-# The configuration is found automatically (~/.config/rmw_multipath/node.json5
+# The configuration is found automatically (<repository>/config/node.json5, ~/.config/rmw_multipath/node.json5
 # or /etc/rmw-multipath/node.json5).  Pass a path only to use another file.
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   echo "source bringup/activate-rmw.sh [/absolute/path/to/node.json5]" >&2

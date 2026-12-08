@@ -1,5 +1,6 @@
 """rmw_zenoh-like configuration: optional sections, discovery order and pairing."""
 import json
+import json5
 from pathlib import Path
 import subprocess
 
@@ -19,6 +20,7 @@ def isolated_environment(monkeypatch, tmp_path):
     monkeypatch.delenv("RMW_MULTIPATH_CONFIG_FILE", raising=False)
     monkeypatch.delenv("ROS_DOMAIN_ID", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("RMW_MULTIPATH_REPOSITORY", str(tmp_path / "repository"))
 
 
 def test_empty_configuration_is_a_single_pc_router(tmp_path):
@@ -115,10 +117,25 @@ def test_config_search_order(monkeypatch, tmp_path):
     monkeypatch.setenv("RMW_MULTIPATH_CONFIG_FILE", str(explicit))
     assert find_config() == explicit.resolve()
     assert find_config(str(user)) == user.resolve()
+    monkeypatch.delenv("RMW_MULTIPATH_CONFIG_FILE")
+    repository = tmp_path / "repository" / "config" / "node.json5"
+    repository.parent.mkdir(parents=True)
+    repository.write_text("{}")
+    assert find_config() == repository.resolve()
+
+
+def test_init_writes_into_the_repository_config_directory(monkeypatch, tmp_path):
+    _host(monkeypatch, ["eno1", "wlx1"], ["eno1"], [])
+    result = onboarding.init(node_id="control")
+    target = tmp_path / "repository" / "config" / "node.json5"
+    assert target.is_file()
+    assert load(target)["node"]["id"] == "control"
+    assert result["data_interfaces"] == ["wlx1"]
 
 
 def test_cpp_runtime_uses_the_same_search_paths():
     source = (ROOT / "ros2_ws/src/rmw_multipath_cpp/default_runtime.cpp").read_text()
+    assert "RMW_MULTIPATH_REPOSITORY_CONFIG" in source and "RMW_MULTIPATH_REPOSITORY" in source
     for path in ("/rmw_multipath/node.json5", "/rmw_multipath/config.yaml",
                  "/etc/rmw-multipath/node.json5", "/etc/ros/multipath/config.yaml"):
         assert path in source
@@ -169,7 +186,7 @@ def test_simultaneous_code_exchange_assigns_complementary_roles(monkeypatch, tmp
 
 def test_sequential_pairing_follows_the_fixed_side(monkeypatch, tmp_path):
     control, robot = _pair_files(monkeypatch, tmp_path)
-    source = json.loads(control.read_text().split("\n", 3)[3])
+    source = json5.loads(control.read_text())
     source["node"]["role"] = "router"
     control.write_text(json.dumps(source))
     onboarding.add_peer(onboarding.pairing_code(str(control)), str(robot))
@@ -181,7 +198,7 @@ def test_sequential_pairing_follows_the_fixed_side(monkeypatch, tmp_path):
 def test_two_fixed_servers_are_rejected(monkeypatch, tmp_path):
     control, robot = _pair_files(monkeypatch, tmp_path)
     for path in (control, robot):
-        source = json.loads(path.read_text().split("\n", 3)[3])
+        source = json5.loads(path.read_text())
         source["node"]["role"] = "server"
         path.write_text(json.dumps(source))
     with pytest.raises(ConfigError, match="both PCs"):

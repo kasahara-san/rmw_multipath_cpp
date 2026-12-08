@@ -121,7 +121,7 @@ OMRを各ROSプロセスに組み込まず常駐サービスにしている理�
 
 ### 4.1 生成される設定
 
-Routerは起動時に `~/.config/rmw_multipath/node.json5` を検証し、`/run/user/<UID>/rmw_multipath/current/` に以下を生成してから、上流のZenoh Router本体をexecする。
+Routerは起動時に `<リポジトリ>/config/node.json5` を検証し、`/run/user/<UID>/rmw_multipath/current/` に以下を生成してから、上流のZenoh Router本体をexecする。
 - `router.json5`（Routerの設定）、`session.json5`（各ROSプロセス用）、`native.json`（RMW用ポリシー）、`omr.json`（OMRへの意図）、`manifest.json`、`env.bash`
 - 同一ユーザで2つ目のRouterは起動できない（`router.lock` のflock）。
 
@@ -280,13 +280,13 @@ Zenoh 1.10.1 にプライベートパッチ（guard v25）を当てた SDK を�
 ## 9. 設定の流れとファイルの場所
 
 ```
-~/.config/rmw_multipath/node.json5（利用者が書く唯一のファイル, git管理外）
+<リポジトリ>/config/node.json5（利用者が書く唯一のファイル, .gitignoreでgit管理外）
   ├─ Router起動時 → /run/user/<UID>/rmw_multipath/current/{router.json5, session.json5, native.json, omr.json, manifest.json}
   ├─ sudo ./multipath omr-server（管制PC）→ /etc/multipath/*.json, mqvpn-server.conf, ss-server-config.json, /etc/rmw-multipath/omr-delegation.json
   └─ sudo ./multipath enroll（両PC）→ /etc/rmw-multipath/<node>-<peer>/backend.json, /etc/rmw-multipath/omr-agent.json
 ```
 
-- 設定ファイルの探索順: `RMW_MULTIPATH_CONFIG_FILE` → `~/.config/rmw_multipath/node.json5` → `/etc/rmw-multipath/node.json5`。
+- 設定ファイルの探索順: `RMW_MULTIPATH_CONFIG_FILE` → `<リポジトリ>/config/node.json5`（ビルド時に埋め込み、`RMW_MULTIPATH_REPOSITORY` で上書き可） → `~/.config/rmw_multipath/node.json5`（旧配置） → `/etc/rmw-multipath/node.json5`。
 - 自動で導出され、利用者が書かない値: DSCP、クラスのポート、RouterのZenoh ID、MQVPNのサブネット・アドレス・TUN名・UDPポート、Actionの内部名。
 - 実行時の観測値で node.json5 が書き換わることはない。
 - 主なsystemdサービス:

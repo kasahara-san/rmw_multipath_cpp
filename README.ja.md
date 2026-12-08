@@ -73,7 +73,7 @@ sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions py
 **② ビルドとペアリング（両方のPC、一般ユーザで実行）**
 
 ```bash
-./multipath setup            # ビルド、~/.config/rmw_multipath/node.json5 の生成、Routerの常駐化
+./multipath setup            # ビルド、config/node.json5 の生成、Routerの常駐化
 ./multipath pair code        # このPCのペアリングコードを表示する
 ./multipath pair add CODE    # 相手PCのコードを貼り付ける（どちらが先でもよい）
 ```
@@ -115,16 +115,16 @@ Routerはログイン時に自動で起動します。再起動は `systemctl --
 
 ### どこに書くか
 
-利用者が編集するのは、PCごとの **`~/.config/rmw_multipath/node.json5`** の1ファイルだけです。このファイルはgit管理外です。他の設定はすべてこのファイルから生成されるため、手で編集しません。
+利用者が編集するのは、PCごとの、このリポジトリ内の **`config/node.json5`** の1ファイルだけです。このファイルは `.gitignore` でgit管理外にしています。他の設定はすべてこのファイルから生成されるため、手で編集しません。
 
 | 種類 | 置き場所 | 作成方法 |
 |---|---|---|
-| 利用者の設定 | `~/.config/rmw_multipath/node.json5` | `setup` / `pair` で生成し、必要な部分だけ手で編集する |
+| 利用者の設定 | `config/node.json5`（リポジトリ内） | `setup` / `pair` で生成し、必要な部分だけ手で編集する |
 | 全項目の見本 | [examples/reference.json5](examples/reference.json5) | — |
 | root用の生成物 | `/etc/multipath/*.json`、`/etc/rmw-multipath/` | `omr-server` / `enroll` が生成する |
 | 秘密情報 | `/etc/rmw-multipath/credentials/`（MQVPNのPSKとTLS、Shadowsocks）、`/var/lib/multipath/pki`（CA） | 管理者が一度だけ用意する。gitには入れない |
 
-設定ファイルは、`RMW_MULTIPATH_CONFIG_FILE` → `~/.config/rmw_multipath/node.json5` → `/etc/rmw-multipath/node.json5` の順に探し、最初に見つかったものを使います。
+設定ファイルは、`RMW_MULTIPATH_CONFIG_FILE` → `<リポジトリ>/config/node.json5` → `~/.config/rmw_multipath/node.json5`（旧配置） → `/etc/rmw-multipath/node.json5` の順に探し、最初に見つかったものを使います。リポジトリの場所はビルド時に埋め込まれ、`RMW_MULTIPATH_REPOSITORY` で上書きできます。
 
 ### node：このPC自身
 
@@ -220,7 +220,7 @@ communication: {
 
 ```bash
 python3 bringup/render-root-v3.py \
-  --config ~/.config/rmw_multipath/node.json5 \
+  --config ~/rmw_multipath_cpp/config/node.json5 \
   --omr-delegation /etc/rmw-multipath/omr-delegation.json \
   --output /tmp/rmw-multipath-enrollment
 sudo bash bringup/install-backend-instance.sh \

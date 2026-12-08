@@ -120,6 +120,8 @@ def main():
     if os.geteuid():
         raise SystemExit('run with sudo')
     config = args.config
+    if not config and (ROOT / 'config/node.json5').exists():
+        config = str(ROOT / 'config/node.json5')
     if not config and os.environ.get('SUDO_UID'):
         home = Path(subprocess.check_output(['getent', 'passwd', os.environ['SUDO_UID']], text=True).split(':')[5])
         candidate = home / '.config/rmw_multipath/node.json5'

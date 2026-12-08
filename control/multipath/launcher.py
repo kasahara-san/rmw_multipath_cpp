@@ -883,11 +883,12 @@ def main(argv=None):
     for name in ("validate", "render", "run", "status"):
         command = commands.add_parser(name)
         command.add_argument("--config", help="default: RMW_MULTIPATH_CONFIG_FILE, "
-                             "~/.config/rmw_multipath/node.json5, /etc/rmw-multipath/node.json5")
+                             "<repository>/config/node.json5, ~/.config/rmw_multipath/node.json5, "
+                             "/etc/rmw-multipath/node.json5")
         if name == "render":
             command.add_argument("--output")
     init = commands.add_parser("init", help="write a node configuration from this PC")
-    init.add_argument("--output", help="default: ~/.config/rmw_multipath/node.json5")
+    init.add_argument("--output", help="default: <repository>/config/node.json5")
     init.add_argument("--system", action="store_true", help="write /etc/rmw-multipath/node.json5")
     init.add_argument("--id", help="node id (default: host name)")
     init.add_argument("--role", choices=("server", "router"),

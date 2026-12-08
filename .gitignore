@@ -12,3 +12,7 @@ __pycache__/
 
 state/
 *.egg-info/
+
+# Per-PC node configuration (multipath init / pair write config/node.json5)
+/config/*
+!/config/README.md

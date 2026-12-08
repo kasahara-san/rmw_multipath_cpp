@@ -24,6 +24,19 @@ add_subdirectory("${CMAKE_CURRENT_BINARY_DIR}/upstream" "${CMAKE_CURRENT_BINARY_
 # `rmw_zenohd` executable name for the configuration-aware launcher.  The
 # launcher execs this binary after generating the single-Router runtime.
 set_target_properties(rmw_zenohd PROPERTIES OUTPUT_NAME rmw_zenohd_core)
+# The default node file lives in this checkout: <repository>/config/node.json5.
+# Record the checkout for the C++ RMW and the installed Python package, so a
+# copy registered in another ROS prefix still finds the same file.
+get_filename_component(RMW_MULTIPATH_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+foreach(config_target rmw_multipath_cpp rmw_zenohd)
+  target_compile_definitions(${config_target} PRIVATE
+    RMW_MULTIPATH_REPOSITORY_CONFIG="${RMW_MULTIPATH_SOURCE_ROOT}/config/node.json5")
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/_source.py"
+  "\"\"\"Generated at build time: the rmw_multipath_cpp checkout.\"\"\"\nSOURCE_ROOT = \"${RMW_MULTIPATH_SOURCE_ROOT}\"\n")
+ament_get_python_install_dir(rmw_multipath_python_install_dir)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/_source.py"
+  DESTINATION "${rmw_multipath_python_install_dir}/multipath")
 install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/router_launcher.py"
   DESTINATION lib/${PROJECT_NAME} RENAME rmw_zenohd)
 set(RMW_MULTIPATH_ZENOH_GUARD_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/../../../.deps/zenoh-guard/zenoh-c/target/release/libzenohc.so" CACHE FILEPATH "Private opt-in Zenoh link priority guard SDK")

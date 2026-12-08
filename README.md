@@ -73,7 +73,7 @@ Set `ipv4.never-default yes` in NetworkManager on every data path. An interface 
 **2. Build and pair (both PCs, as the ROS user)**
 
 ```bash
-./multipath setup            # build, write ~/.config/rmw_multipath/node.json5, start the Router service
+./multipath setup            # build, write config/node.json5, start the Router service
 ./multipath pair code        # print this PC's pairing code
 ./multipath pair add CODE    # paste the other PC's code (either order)
 ```
@@ -115,16 +115,16 @@ The Router starts automatically at login. Restart it with `systemctl --user rest
 
 ### Where parameters live
 
-The only file a user edits is **`~/.config/rmw_multipath/node.json5`** on each PC. It is not tracked by Git. Everything else is generated from it and is not edited by hand.
+The only file a user edits is **`config/node.json5`** in this repository on each PC. It is ignored by Git (`.gitignore`). Everything else is generated from it and is not edited by hand.
 
 | Kind | Location | Created by |
 |---|---|---|
-| User configuration | `~/.config/rmw_multipath/node.json5` | `setup` / `pair`; edit only what you need |
+| User configuration | `config/node.json5` (in the repository) | `setup` / `pair`; edit only what you need |
 | Every field, annotated | [examples/reference.json5](examples/reference.json5) | — |
 | Generated root files | `/etc/multipath/*.json`, `/etc/rmw-multipath/` | `omr-server` / `enroll` |
 | Secrets | `/etc/rmw-multipath/credentials/` (MQVPN PSK and TLS, Shadowsocks), `/var/lib/multipath/pki` (CA) | prepared once by the administrator; never in Git |
 
-The configuration is looked up in this order and the first file found is used: `RMW_MULTIPATH_CONFIG_FILE` → `~/.config/rmw_multipath/node.json5` → `/etc/rmw-multipath/node.json5`.
+The configuration is looked up in this order and the first file found is used: `RMW_MULTIPATH_CONFIG_FILE` → `<repository>/config/node.json5` → `~/.config/rmw_multipath/node.json5` (older location) → `/etc/rmw-multipath/node.json5`. The repository path is embedded at build time; `RMW_MULTIPATH_REPOSITORY` overrides it.
 
 ### node: this PC
 
@@ -220,7 +220,7 @@ After a change, run `./multipath validate` and restart the Router. If you change
 
 ```bash
 python3 bringup/render-root-v3.py \
-  --config ~/.config/rmw_multipath/node.json5 \
+  --config ~/rmw_multipath_cpp/config/node.json5 \
   --omr-delegation /etc/rmw-multipath/omr-delegation.json \
   --output /tmp/rmw-multipath-enrollment
 sudo bash bringup/install-backend-instance.sh \

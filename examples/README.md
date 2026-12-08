@@ -14,7 +14,7 @@ Files in this directory describe the reusable middleware without assuming a robo
 | `performance-evaluation-paths.json` | Test-path description for repeatable evaluation |
 | `letnote-v3-*.json5` | A recorded physical testbed profile; replace its hardware values |
 
-Normally no file needs to be written by hand: `multipath init` creates `~/.config/rmw_multipath/node.json5` and `multipath pair` adds the other PC. Edit the file only to set priorities or to restrict which ROS names cross the WAN; the other examples show those fields.
+Normally no file needs to be written by hand: `multipath init` creates `config/node.json5` in the repository and `multipath pair` adds the other PC. Edit the file only to set priorities or to restrict which ROS names cross the WAN; the other examples show those fields.
 
 Validate a file before rendering or starting it:
 

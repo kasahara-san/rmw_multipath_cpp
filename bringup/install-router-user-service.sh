@@ -2,7 +2,8 @@
 set -euo pipefail
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-# Without an argument the Router finds ~/.config/rmw_multipath/node.json5 or
+# Without an argument the Router finds <repository>/config/node.json5,
+# ~/.config/rmw_multipath/node.json5 or
 # /etc/rmw-multipath/node.json5 itself, so later `multipath pair` edits only
 # need a service restart.
 config=${1:-}

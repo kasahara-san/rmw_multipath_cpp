@@ -12,6 +12,10 @@
 #include <stdexcept>
 #include <thread>
 
+#ifndef RMW_MULTIPATH_REPOSITORY_CONFIG
+#define RMW_MULTIPATH_REPOSITORY_CONFIG ""
+#endif
+
 namespace rmw_multipath_cpp::multipath {
 namespace {
 std::string env(const char * name) {
@@ -33,7 +37,11 @@ public:
       // Without any file the upstream rmw_zenoh behavior is kept.
       std::string home = env("XDG_CONFIG_HOME");
       if (home.empty()) {home = env("HOME") + "/.config";}
-      for (const auto & candidate : {home + "/rmw_multipath/node.json5",
+      // <repository>/config/node.json5 of the checkout this RMW was built from.
+      std::string repository = env("RMW_MULTIPATH_REPOSITORY");
+      repository = repository.empty() ? std::string{RMW_MULTIPATH_REPOSITORY_CONFIG} :
+        repository + "/config/node.json5";
+      for (const auto & candidate : {repository, home + "/rmw_multipath/node.json5",
           home + "/rmw_multipath/config.yaml", std::string{"/etc/rmw-multipath/node.json5"},
           std::string{"/etc/ros/multipath/config.yaml"}}) {
         if (std::filesystem::is_regular_file(candidate)) {config = candidate; break;}

@@ -19,7 +19,8 @@ user_gid=${SUDO_GID:-}
 user_home=$(getent passwd "$user_uid" | cut -d: -f6)
 config=${1:-}
 if [[ -z $config ]]; then
-  for candidate in "$user_home/.config/rmw_multipath/node.json5" /etc/rmw-multipath/node.json5; do
+  for candidate in "$project/config/node.json5" "$user_home/.config/rmw_multipath/node.json5" \
+      /etc/rmw-multipath/node.json5; do
     [[ -f $candidate ]] && { config=$candidate; break; }
   done
 fi

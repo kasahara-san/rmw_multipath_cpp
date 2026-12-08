@@ -60,7 +60,7 @@ ROS 2アプリから見ると、通常のRMWと変わらない。
    - MQVPNサーバ、Shadowsocksサーバ
    - 認証済みピア探索、OMR委任ファイル
 4. `rmw_multipath_cpp` を `/opt/ros/humble` に登録した（rootサービスがスカウトに使う）。
-5. `~/.config/rmw_multipath/node.json5` を作成した。
+5. `~/.config/rmw_multipath/node.json5` を作成した（現在の既定の配置は `~/rmw_multipath_cpp/config/node.json5`）。
    - ノードID `letnote-control`、`ros_domain_id: 10`（~/.bashrc の値に合わせた）、`logical_domain: 0`
    - 論文の3クラスと、Table 1相当の許可ルールを記述した。
 6. `sudo ./multipath enroll` を実行し、ユーザサービスのRouterを再起動した。
