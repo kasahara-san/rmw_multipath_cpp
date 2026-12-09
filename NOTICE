@@ -1,10 +1,28 @@
 rmw_multipath_cpp / ROS 2 multipath management prototype
-New source files: Apache-2.0, except files with another explicit notice.
+Copyright 2026 the rmw_multipath_cpp authors
+
+Source files in this repository are licensed under Apache-2.0 (LICENSE),
+except files that carry another SPDX-License-Identifier:
+
+- bringup/omr-multipath-mqvpn: GPL-2.0-only.  It runs inside the
+  OpenMPTCProuter (OMR) appliance and extends OMR's /etc/init.d/mqvpn
+  (Copyright (C) Ycarus (Yannick Chabanois) for OpenMPTCProuter, GPL-2.0) by
+  sourcing it at run time.  It is a separate program: no other file of this
+  repository links with it.
+
 Native RMW API implementation is compiled from ros2/rmw_zenoh 0.1.11, commit
 93828796adeeb0dfd0bae3baffafd741cb322863. Upstream copyright, Apache-2.0 and
 BSD-2-Clause source notices are retained by prepare_upstream.py.
-Zenoh and third-party libraries retain their own licenses.
-measurement.py and qos.py reuse the surrounding legacy project through symlinks;
-the source repository has no top-level license declaration. This NOTICE does not
-relicense those pre-existing files. Confirm redistribution rights before an OSS
-release containing that legacy code. See docs/DEPENDENCIES.txt.
+
+Fetched at build or setup time, not included in this repository, each under
+its own license (see docs/DEPENDENCIES.txt):
+- Zenoh and zenoh-c (EPL-2.0 OR Apache-2.0) and their Rust crates.
+- MQVPN with embedded XQUIC (Apache-2.0).  patches/ holds this project's
+  changes to them.  "mqvpn" is a trademark of the mqvpn project; this project
+  uses MQVPN and is not an official mqvpn distribution.
+- The official OpenMPTCProuter image (the GPL versions and other licenses
+  stated by OpenMPTCProuter and by each of its OpenWrt packages), downloaded by `sudo ./multipath omr` from openmptcprouter.com and
+  checked against a pinned SHA-256.  It is modified only on the user's own
+  machine.  Whoever redistributes a resulting appliance image takes on the
+  obligations of those licenses (for example offering the corresponding
+  source).

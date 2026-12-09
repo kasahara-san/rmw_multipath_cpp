@@ -21,8 +21,12 @@ Pinned source dependencies
   dependency; ordinary ROS nodes do not invoke cargo.
 
 Network/runtime dependencies
-- OpenMPTCProuter 0.65 deployment family. License information and component
-  licenses must be taken from the deployed OMR image/SBOM.
+- OpenMPTCProuter v0.65-6.18 official x86_64 image, downloaded by
+  `sudo ./multipath omr` and checked against the SHA-256 in
+  control/multipath/provision.py; not redistributed by this repository.
+  License information and component licenses must be taken from the OMR
+  image/SBOM. bringup/omr-multipath-mqvpn (GPL-2.0-only) extends its
+  /etc/init.d/mqvpn.
 - Linux MPTCP from the deployed OMR/Linux kernel, GPL-2.0 WITH Linux-syscall-note.
 - MQVPN 0.19.2 with embedded XQUIC, used for shared MPQUIC. Its fetched source,
   binary checksum and upstream license must match MQVPN-SHA256SUMS.txt and the

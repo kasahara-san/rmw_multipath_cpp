@@ -17,20 +17,24 @@
     id: "robot",
     zenoh_id: "cd996a636a049b7cf64225fabb928f77", // optional: derived from id unless the
                                    // peer sets node.router_id
-    certificate_common_name: "robot.example", // optional authenticated identity
+    certificate_common_name: "robot.example", // informational; currently no effect
     addresses: ["192.0.2.10"],     // required only for static discovery
-    namespaces: ["/robot"],        // identity/documentation boundary
+    namespaces: ["/robot"],        // informational; currently no effect
     transports: ["mpquic", "mptcp"],
     interfaces: "auto",            // or an allowlisted NIC-name array
+    // application_address: "10.200.0.1", // with omr.application_address; default: OMR fixed address
     // overlay_slot: 12,             // only to resolve a derived collision
     // mpquic_udp_port: 41000,       // only to resolve a derived collision
+    // Control PC only; written by `pair add` from the robot's pairing code.
+    // How `sudo ./multipath omr` reaches the robot over SSH.
+    ssh: { user: "ros", host: "192.0.2.10", repository: "/home/ros/rmw_multipath_cpp" },
   }],
 
   zenoh: {
     local_socket: "auto",          // generated under XDG_RUNTIME_DIR
     queries_default_timeout_ms: 600000,
     shared_memory: false,           // upstream support is experimental
-    multicast_scouting: false,      // WAN discovery is handled by OMR
+    multicast_scouting: false,      // currently no effect: OMR discovery finds peers
   },
 
   omr: {
@@ -40,8 +44,9 @@
     discovery: "static",           // "multicast" or "static"
     overlay_ipv4: "10.248.0.0/15",
     control_socket: "/run/rmw-multipath/omr.sock",
-    // server: {},                   // reserved for enrolled OMR metadata
-    // state_directory: "...",      // reserved; root service owns state
+    // application_address: "10.249.0.1", // default: 10.249.0.1 (control) / 10.200.0.1 (robot)
+    // server: {},                   // reserved; currently no effect
+    // state_directory: "...",      // reserved; currently no effect
     transports: {
       mpquic: {
         enabled: true,
@@ -105,13 +110,15 @@
     ],
   },
 
+  // Reserved; currently no effect (root services use fixed intervals).
   monitoring: {
     enabled: true,
     interval_seconds: 2,
     history_database: "/var/lib/rmw-multipath/measurements.sqlite3",
   },
 
-  // Secret material is referenced, never embedded in JSON5.
+  // Reserved; currently no effect.  `sudo ./multipath omr` creates and
+  // distributes certificates and keys in fixed locations.
   security: {
     ca_file: "/etc/rmw-multipath/credentials/ca.crt",
     certificate_file: "/etc/rmw-multipath/credentials/node.crt",

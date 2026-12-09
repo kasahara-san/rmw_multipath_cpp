@@ -1,5 +1,12 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
+# Copyright 2026 the rmw_multipath_cpp authors
+#
+# Extends /etc/init.d/mqvpn of OpenMPTCProuter, Copyright (C) Ycarus
+# (Yannick Chabanois) <ycarus@zugaina.org>, licensed under the GNU GPL v2,
+# which this script sources at run time.  Unlike the rest of rmw_multipath_cpp
+# (Apache-2.0), this file is therefore GPL-2.0-only; see NOTICE.
+#
 # Extend the installed OMR MQVPN UCI generator and procd integration.
 # The original /etc/init.d/mqvpn remains the rollback service.
 

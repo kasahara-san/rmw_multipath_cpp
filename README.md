@@ -310,6 +310,7 @@ The configuration is looked up in this order and the first file found is used: `
 | `role` | `server` / `router` | `server` is the OMR Server (control side), `router` the OMR Router (robot side). Set by `pair` |
 | `ros_domain_id` | integer (default: `ROS_DOMAIN_ID`) | this PC's ROS domain |
 | `logical_domain` | integer (default: `ros_domain_id`) | domain shared by both PCs. The PCs connect even with different `ROS_DOMAIN_ID` values as long as this matches |
+| `router_id` | lowercase hexadecimal, up to 32 digits (default: derived from `id`) | this PC's Zenoh Router id. Normally omitted; if set, write the same value into the other PC's `peers[].zenoh_id` |
 
 ### peers: the other PC (written by `pair add`)
 
@@ -319,6 +320,10 @@ The configuration is looked up in this order and the first file found is used: `
 | `addresses` | array of IP addresses | candidate addresses for finding the peer (required with `omr.discovery: static`) |
 | `transports` | subset of `mpquic` / `mptcp` (default: both) | transports allowed with this peer |
 | `application_address` | IPv4 address | the peer's address inside the OMR tunnel. Set together with `omr.application_address` |
+| `zenoh_id` | lowercase hexadecimal (default: derived from the peer's `id`) | the peer's Zenoh Router id. Set it only when the peer sets `node.router_id` |
+| `interfaces` | `"auto"` (default) / array of NIC names | this PC's NICs that accept Zenoh connections from this peer. `auto` does not filter by NIC; the authenticated Zenoh id decides |
+| `overlay_slot` | 0 to 8191 (default: derived from both `id`s) | number of the tunnel /29. Set it only when `validate` reports a collision |
+| `mpquic_udp_port` | 1024 to 65535 (default: derived from both `id`s) | UDP port of this robot's MQVPN server. Set it only when `validate` reports a collision |
 | `ssh` | `{user, host, repository}` | control PC only: how `omr` reaches this robot (user and management address of the robot, and the repository path there). Taken from the robot's pairing code; edit it if the robot is reached differently |
 
 ### omr: paths and transports
@@ -335,6 +340,9 @@ The configuration is looked up in this order and the first file found is used: `
 | `transports.mptcp.congestion_control` | `cubic` (default) / `reno` | MPTCP congestion control; limited to what both PCs support |
 | `transports.*.enabled` | `true` / `false` | whether the transport is used |
 | `overlay_ipv4` | private network of /16 or larger (default: `10.248.0.0/15`) | tunnel address range. Change it only if it overlaps another network |
+| `transports.*.reliable_compatibility` | `true` / `false` (default) | `true` lets `best_effort` / `inherit` classes use this transport (MPTCP always retransmits, so they are delivered as `reliable`). Effective only together with the class's `allow_reliable_compatibility` |
+| `role` | `server` / `router` (default: `node.role`) | omit it; if written it must equal `node.role` |
+| `control_socket` | absolute path (default: `/run/rmw-multipath/omr.sock`) | socket between the Router and the root management service. Normally omitted |
 
 ### communication: classes and allow rules (priority and filtering)
 
@@ -351,18 +359,28 @@ Without `communication`, all traffic reaches the peer in one `default` class (pr
 | `maximum_frequency_hz` | positive number | the sender downsamples to this rate (Topics only) |
 | `bandwidth_limit_mbps` | positive number | caps the class bandwidth where it leaves on a path; excess is dropped |
 | `queue_size` | 1 to 16 (default: 2) | send buffer count; larger absorbs bursts but adds latency. There is one queue per Zenoh priority, so classes with the same `priority` share it and the class written last wins |
-| `timeout_ms` | 1 to 3600000 | reply timeout for Services and Actions |
+| `timeout_ms` | 1 to 3600000 (default: 300000) | reply timeout for Services and Actions |
+| `congestion_control` | `block` / `drop` (default: `block` for `reliable`, otherwise `drop`) | when the send queue is full, wait for space (`block`) or drop the new message (`drop`). Independent of `reliability` |
+| `allow_reliable_compatibility` | `true` / `false` (default) | allows `best_effort` / `inherit` with `transport: "mptcp"`. Set `omr.transports.mptcp.reliable_compatibility` to `true` as well |
 
 **Rules** (`rules[]`) select which ROS traffic leaves the PC and in which class.
 
 | Key | Values | Effect |
 |---|---|---|
 | `kind` | `topic` / `service` / `action` | one `action` rule allows SendGoal, Cancel, Result, Feedback and Status together |
-| `name`, `type` | exact ROS name and type (e.g. `std_msgs/msg/String`) | the traffic concerned (no wildcards) |
+| `name`, `type` | exact ROS name and type (e.g. `std_msgs/msg/String`); both required | the traffic concerned (no wildcards). The kind in `type` (`msg` / `srv` / `action`) must match `kind` |
 | `class` | a name defined in `classes` | treatment applied |
 | `from`, `to` | `node.id` / `peers[].id` | direction. Topic: publisher → subscriber; Service/Action: caller → server |
 | `allow` | `true` (default) / `false` | `false` blocks explicitly |
 | `bidirectional` | default `true` for Service/Action, `false` for Topic | also allow the reverse direction |
+| `timeout_ms` | 1 to 3600000 (default: the class's `timeout_ms`) | reply timeout for this Service or Action only |
+
+**Section-wide settings** (directly under `communication`)
+
+| Key | Values | Effect |
+|---|---|---|
+| `unlisted` | `allow` / `deny` (default: `allow` without `rules`, otherwise `deny`) | whether traffic not listed in a rule leaves the PC. `allow` cannot be combined with `rules` yet |
+| `defaults.class` | class name (default: the only class, otherwise `default`) | class of rules without `class`, and of traffic under `unlisted: "allow"` |
 
 Keep `communication` identical on both PCs. Example (the three classes from the paper):
 
@@ -382,12 +400,34 @@ communication: {
 }
 ```
 
-### Other sections
+### Top level
 
-| Section | Main keys | Effect |
+| Key | Values | Effect |
 |---|---|---|
-| `zenoh` | `queries_default_timeout_ms` (default: 600000), `shared_memory` (default: false) | Zenoh query timeout and shared memory |
-| `monitoring` | `enabled` (default: true), `interval_seconds` (default: 2) | how often path and VPN state is observed |
+| `schema_version` | `3` (default) | version of the file format; `setup` writes it |
+
+### zenoh: Zenoh behavior
+
+| Key | Values | Effect |
+|---|---|---|
+| `queries_default_timeout_ms` | 1000 to 3600000 (default: 600000) | default timeout of Zenoh queries (the mechanism under Services) |
+| `shared_memory` | `true` / `false` (default) | use shared memory for traffic within one PC (experimental upstream) |
+| `local_socket` | `"auto"` (default) / absolute path | UNIX socket between ROS nodes and the Router. `auto` creates it under `XDG_RUNTIME_DIR` |
+
+### Accepted but currently without effect
+
+These keys are accepted without error but do not change behavior in this version (they are reserved). There is no need to write them.
+
+| Key | Current behavior |
+|---|---|
+| `monitoring.enabled`, `monitoring.interval_seconds`, `monitoring.history_database` | the root services observe paths and VPNs at their own fixed intervals |
+| `security.ca_file`, `security.certificate_file`, `security.private_key_file`, `security.peer_state_directory` | certificates and keys are created and distributed by `sudo ./multipath omr` and kept in fixed locations (see [Where parameters live](#where-parameters-live)) |
+| `zenoh.multicast_scouting` | peers are found by OMR's authenticated discovery; Zenoh multicast scouting is always off |
+| `omr.server`, `omr.state_directory` | the root services manage these themselves |
+| `peers[].namespaces` | informational; it does not restrict ROS names (restrict traffic with `rules`) |
+| `peers[].certificate_common_name` | informational; peers are authenticated by the certificates and ids that `omr` issues |
+
+Every field, annotated: [examples/reference.json5](examples/reference.json5).
 
 After a change, run `./multipath validate` and restart the Router. If you changed paths or OMR-related items (`omr`, adding or removing classes), rerun `sudo ./multipath omr` on the control PC.
 
@@ -445,4 +485,4 @@ See [`docs/README.md`](docs/README.md). [`docs/COMMUNICATION_SPEC_FOR_AI_2026120
 
 ## License
 
-Apache-2.0. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE) and [`docs/DEPENDENCIES.txt`](docs/DEPENDENCIES.txt).
+Apache-2.0, except `bringup/omr-multipath-mqvpn` (GPL-2.0-only; it runs inside the OMR appliance and extends an OMR script). This repository does not include OpenMPTCProuter, Zenoh or MQVPN: they are downloaded at build or setup time under their own licenses. Whoever redistributes a built OMR appliance image takes on the GPL obligations of OpenMPTCProuter. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE) and [`docs/DEPENDENCIES.txt`](docs/DEPENDENCIES.txt).

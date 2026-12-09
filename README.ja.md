@@ -310,6 +310,7 @@ cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレス�
 | `role` | `server` / `router` | `server` は OMR Server（管制側）、`router` は OMR Router（ロボット側）。`pair` が自動で決める |
 | `ros_domain_id` | 整数（既定: `ROS_DOMAIN_ID`） | このPCのROSドメイン |
 | `logical_domain` | 整数（既定: `ros_domain_id`） | 2台の間で共有するドメイン。2台の `ROS_DOMAIN_ID` が異なっても、この値をそろえればつながる |
+| `router_id` | 英小文字の16進数で32桁まで（既定: `id` から自動で決まる） | このPCのZenoh Routerの識別子。普段は書かない。書いた場合は相手の `peers[].zenoh_id` にも同じ値を書く |
 
 ### peers：相手のPC（`pair add` が自動で書く）
 
@@ -319,6 +320,10 @@ cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレス�
 | `addresses` | IPアドレスの配列 | 相手を探す候補のアドレス（`omr.discovery: static` のときは必須） |
 | `transports` | `mpquic` / `mptcp` の部分集合（既定: 両方） | この相手との通信に使えるトランスポート |
 | `application_address` | IPv4アドレス | OMRトンネル内での相手のアドレス。`omr.application_address` と同時に指定する |
+| `zenoh_id` | 英小文字の16進数（既定: 相手の `id` から自動で決まる） | 相手のZenoh Routerの識別子。相手が `node.router_id` を書いたときだけ合わせる |
+| `interfaces` | `"auto"`（既定） / NIC名の配列 | この相手からのZenoh接続を受け付けるこのPCのNIC。`auto` はNICで絞らず、認証済みのZenoh識別子だけで判定する |
+| `overlay_slot` | 0〜8191（既定: 2台の `id` から自動で決まる） | トンネル用の/29の番号。`validate` が衝突を報告したときだけ書く |
+| `mpquic_udp_port` | 1024〜65535（既定: 2台の `id` から自動で決まる） | このロボット用のMQVPNサーバのUDPポート。`validate` が衝突を報告したときだけ書く |
 | `ssh` | `{user, host, repository}` | 管制PCだけ：`omr` がこのロボットに入る方法（ロボットのユーザ名、管理用アドレス、そこでのリポジトリのパス）。ロボットのペアリング用コードから入る。別の経路で入る場合は書き換える |
 
 ### omr：回線とトランスポート
@@ -335,6 +340,9 @@ cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレス�
 | `transports.mptcp.congestion_control` | `cubic`（既定） / `reno` | MPTCPの輻輳制御。両方のPCで使えるものに限られる |
 | `transports.*.enabled` | `true` / `false` | そのトランスポートを使うかどうか |
 | `overlay_ipv4` | プライベートな/16以上のネットワーク（既定: `10.248.0.0/15`） | トンネルのアドレス帯。他の網と重なるときだけ変える |
+| `transports.*.reliable_compatibility` | `true` / `false`（既定） | `true` にすると、`best_effort` / `inherit` のクラスもこのトランスポートで運べる（MPTCPは常に再送するので、実際には `reliable` として届く）。クラス側の `allow_reliable_compatibility` と両方で `true` にしたときだけ有効 |
+| `role` | `server` / `router`（既定: `node.role`） | 書かない。書く場合は `node.role` と同じ値にする |
+| `control_socket` | 絶対パス（既定: `/run/rmw-multipath/omr.sock`） | Routerがrootの管理サービスと話すためのソケット。普段は書かない |
 
 ### communication：通信クラスと許可ルール（優先度制御と遮断）
 
@@ -351,18 +359,28 @@ cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレス�
 | `maximum_frequency_hz` | 正の数 | 送信側でこの周波数まで間引く（Topicのみ） |
 | `bandwidth_limit_mbps` | 正の数 | 回線に出るときに、このクラスの帯域を上限で制限する（超えた分は破棄） |
 | `queue_size` | 1〜16（既定: 2） | 送信待ちのバッファ数。大きいとバーストに強くなるが、遅延が増える。Zenohの優先度ごとに1つなので、同じ `priority` のクラスが複数あると、後に書いたクラスの値になる |
-| `timeout_ms` | 1〜3600000 | ServiceとActionの応答待ちの上限 |
+| `timeout_ms` | 1〜3600000（既定: 300000） | ServiceとActionの応答待ちの上限 |
+| `congestion_control` | `block` / `drop`（既定: `reliable` なら `block`、それ以外は `drop`） | 送信待ちのバッファがいっぱいのとき、空くまで待つ（`block`）か、新しいメッセージを捨てる（`drop`）か。`reliability` とは独立に選べる |
+| `allow_reliable_compatibility` | `true` / `false`（既定） | `transport: "mptcp"` で `best_effort` / `inherit` を許す。`omr.transports.mptcp.reliable_compatibility` と両方で `true` にする |
 
 **ルール**（`rules[]`）：どのROS通信をどのクラスで外に出すかを決めます。
 
 | キー | 選択肢 | 効果 |
 |---|---|---|
 | `kind` | `topic` / `service` / `action` | `action` 1件で、SendGoal・Cancel・Result・Feedback・Statusをまとめて許可する |
-| `name`, `type` | 完全一致のROS名と型（例: `std_msgs/msg/String`） | 対象の通信（ワイルドカード不可） |
+| `name`, `type` | 完全一致のROS名と型（例: `std_msgs/msg/String`）。どちらも必須 | 対象の通信（ワイルドカード不可）。`type` の種類（`msg` / `srv` / `action`）は `kind` と合わせる |
 | `class` | `classes` で定義した名前 | 適用する扱い |
 | `from`, `to` | `node.id` / `peers[].id` | 方向。Topicは発行側→購読側、Service・Actionは呼び出し側→提供側 |
 | `allow` | `true`（既定） / `false` | `false` で明示的に遮断する |
 | `bidirectional` | 既定: Service・Actionは `true`、Topicは `false` | 逆方向も許可する |
+| `timeout_ms` | 1〜3600000（既定: クラスの `timeout_ms`） | このServiceまたはActionだけ応答待ちの上限を変える |
+
+**全体の設定**（`communication` の直下）
+
+| キー | 選択肢 | 効果 |
+|---|---|---|
+| `unlisted` | `allow` / `deny`（既定: `rules` がなければ `allow`、あれば `deny`） | ルールに書いていない通信を外に出すか。`rules` と `allow` は今は併用できない |
+| `defaults.class` | クラス名（既定: クラスが1つならそれ、なければ `default`） | `class` を省いたルールと、`unlisted: "allow"` の通信に使うクラス |
 
 2台の `communication` は同じ内容にしてください。設定例（論文の3クラス）:
 
@@ -382,12 +400,34 @@ communication: {
 }
 ```
 
-### その他
+### ファイルの先頭
 
-| セクション | 主なキー | 効果 |
+| キー | 選択肢 | 効果 |
 |---|---|---|
-| `zenoh` | `queries_default_timeout_ms`（既定: 600000）、`shared_memory`（既定: false） | Zenohのクエリのタイムアウトと、共有メモリの使用 |
-| `monitoring` | `enabled`（既定: true）、`interval_seconds`（既定: 2） | 回線とVPNの状態を観測する周期 |
+| `schema_version` | `3`（既定） | ファイル形式の版。`setup` が書く |
+
+### zenoh：Zenohの動作
+
+| キー | 選択肢 | 効果 |
+|---|---|---|
+| `queries_default_timeout_ms` | 1000〜3600000（既定: 600000） | Zenohのクエリ（Serviceの下の仕組み）の既定のタイムアウト |
+| `shared_memory` | `true` / `false`（既定） | 同じPC内の通信に共有メモリを使う（上流でも試験的な機能） |
+| `local_socket` | `"auto"`（既定） / 絶対パス | ROSのノードとRouterの間のUNIXソケット。`auto` は `XDG_RUNTIME_DIR` の下に作る |
+
+### 受け付けるが、現在は効果のない項目
+
+次の項目は書いてもエラーにはなりませんが、今のバージョンでは動作に影響しません（将来のために予約しています）。書く必要はありません。
+
+| キー | 現状 |
+|---|---|
+| `monitoring.enabled`、`monitoring.interval_seconds`、`monitoring.history_database` | 回線とVPNの観測は、rootのサービスがそれぞれ固定の周期で行っている |
+| `security.ca_file`、`security.certificate_file`、`security.private_key_file`、`security.peer_state_directory` | 証明書と鍵は `sudo ./multipath omr` が作って配り、固定の場所に置く（「[どこに書くか](#どこに書くか)」を参照） |
+| `zenoh.multicast_scouting` | 相手探しはOMR側の認証付きの探索が担い、Zenohのマルチキャスト探索は常に無効 |
+| `omr.server`、`omr.state_directory` | rootのサービスが自分で管理する |
+| `peers[].namespaces` | 記録用。ROS名の範囲の制限には使われない（通信の制限は `rules` で書く） |
+| `peers[].certificate_common_name` | 記録用。相手の認証は `omr` が発行した証明書と識別子で行う |
+
+全項目に注釈を付けた見本は [examples/reference.json5](examples/reference.json5) です。
 
 設定を変えたら `./multipath validate` で確認し、Routerを再起動します。回線やOMRに関わる項目（`omr`、クラスの追加・削除）を変えた場合は、管制PCで `sudo ./multipath omr` を再実行します。
 
@@ -445,4 +485,4 @@ python3 -m pytest            # 単体テスト（ネットワークは変更し�
 
 ## ライセンス
 
-Apache-2.0。[`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、[`docs/DEPENDENCIES.txt`](docs/DEPENDENCIES.txt) を参照してください。
+Apache-2.0。ただし `bringup/omr-multipath-mqvpn` だけは GPL-2.0-only です（OMR の中で動き、OMR のスクリプトを拡張するため）。このリポジトリには OpenMPTCProuter・Zenoh・MQVPN は含まれず、ビルド時や構築時にそれぞれのライセンスのもとで取得します。組み上がった OMR のVMイメージを他の人に配る場合は、OpenMPTCProuter の GPL の義務を負います。[`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、[`docs/DEPENDENCIES.txt`](docs/DEPENDENCIES.txt) を参照してください。
