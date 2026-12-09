@@ -121,6 +121,20 @@
 - 実機検証（2026-12-09、管制PC＋建設機械2台、有線L2スイッチ3台、各経路 4 Mbit/s）: クリーンな状態から `sudo ./multipath omr` で2台とも `ready`。mpquic・mptcp とも、2台それぞれで pose・joint_states・サービス・アクションが100%届いた（image_raw は帯域制限のため 66〜77%）。
 - 複数台では、建設機械の Router はVM内のMPTCPの設定を管制PCの共有値に合わせる（`ClientProtocols.validate()`。公式イメージの既定は `bbr` で、そのままだと管制PCに拒否される）。
 
+#### 4.0.1 要件の自動確認・回線の自動追従・`node.json5` の自動反映（2026-12-09）
+
+- 要件: `multipath setup` / `pair add` は足りないUbuntuパッケージを `sudo apt-get install` で入れ（`provision.PACKAGES`、失敗時は `apt-get update` して再試行）、ROS 2 Humble が無ければ `ERROR`。`omr` / `omr-router` は root で同じ確認をする（`p.ensure_packages(role)`）。`install/` がソースより古ければ呼び出したユーザで作り直す（`p.ensure_build()`、`install/.built` スタンプ）。`setup` は端末で `--role` 無しなら管制PCかを尋ねる。
+- `omr.interfaces: "auto"`（`init` の既定）: `p.data_interfaces()` が、管理用NIC・携帯回線モデム（`DEVTYPE=wwan` または `IFF_NOARP`）を除く物理Ethernet系NICを選ぶ（建設機械は有線のみ）。サービスへは include `*` を渡すので、後から挿したNICも加わる。`p.ensure_data_nics()` と addressing の `data_never_default` が NetworkManager の接続に `ipv4.never-default` を設定する（IPv6は設定がある場合のみ）。
+- 建設機械VM: `omr_links.sync_vpn_paths()` が carrier のある `eth[1-9]` を `multipath_mqvpn.multipath.path` に加えてMQVPNクライアントを再起動する（増えたときだけ）。autoip フックの `cleanup_stale_generations()` がNIC抜き差しで残った古い 169.254/16 の規則と表を消す（残るとMQVPNの経路ゲートが通らず回線が戻らない）。
+- 自動反映: `omr` / `omr-router` の最後に `p.install_config_watch()` が `rmw-multipath-apply.path`（`PathChanged=<repo>/config/node.json5`）と `.service`（oneshot、`SUDO_UID` 等で元のユーザを渡す）を入れる。`bringup/apply-config.py` が書き込みの落ち着くのを待ち、管制PCは `provision-omr-server.py --local`（ロボットへは接続しない）、建設機械は `provision-omr-router.py` を実行する。
+  - 結果は `/var/lib/rmw-multipath-apply/status.json`（`applied` / `invalid` / `failed` / `blocked` / `applying`）で、`./multipath status` の `config_apply` に出る（保存後まだ反映していなければ `pending`）。
+  - リポジトリのコード（`p.code_digest()`）が最後の sudo 実行時と違えば `blocked`。ユーザが書けるコードを root が勝手に実行しないため。
+  - 管制PCは配布したバンドルのSHA-256を `/var/lib/multipath-peer-network/delivered-bundles.json` に記録し、`--local` で違うロボット（新しいロボット）を `notes` に挙げる。
+  - 手動実行と自動反映は `/run/rmw-multipath-apply.lock` で直列化する。
+- `unlisted: allow` のACL・QoSに `<domain>/**/@adv/**` を追加した。Zenohの `**` は `@` で始まるチャンクに一致しないため、ルール無しの既定設定では Transient Local の履歴問い合わせが遮断されていた。
+- `./multipath verify` は `tests/verify_robots.py`（`node.json5` の `peers[].ssh` から全ロボットを順に、Topic・Transient Local・Service・Action）。従来の負荷・DSCP検証は `tests/omr_two_pc_verify.py`（開発用）。
+- 実機確認（2026-12-09、3台）: PC1で `enp0s31f6` が eth4 として自動追加。PC2でUSB-NICを抜き差しして3回線に復帰。`node.json5` の保存で3台とも `applied`、壊れた保存は `invalid`、コード変更後は `blocked`、未配布ロボットは `notes` に出た。`verify` は2台ともPASS。
+
 
 ### 4.1 `bringup/provision-omr-server.py`（`sudo ./multipath omr-server` の本体）
 

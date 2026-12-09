@@ -57,8 +57,8 @@ def test_two_pc_configuration_needs_only_role_and_peer_id(tmp_path):
     subjects = {value["id"]: value for value in acl["subjects"]}
     assert subjects["robot"]["zids"] == [derived_zenoh_id("robot")]
     keys = {key for rule in acl["rules"] for key in rule["key_exprs"]}
-    assert {"0/**", "@ros2_lv/0/**"} <= keys
-    assert router["qos"]["network"][0]["key_exprs"] == ["0/**"]
+    assert {"0/**", "0/**/@adv/**", "@ros2_lv/0/**"} <= keys  # @adv: Transient Local history
+    assert router["qos"]["network"][0]["key_exprs"] == ["0/**", "0/**/@adv/**"]
     assert router["qos"]["network"][0]["overwrite"]["multipath_class"] == port
     native = json.loads(Path(manifest["files"]["native.json"]).read_text())
     assert native["publishers"][0]["name_regex"] == "^/.*$"
@@ -151,7 +151,8 @@ def test_init_reserves_the_default_route_interface(monkeypatch, tmp_path):
     _host(monkeypatch, ["eno1", "wlx1", "wlx2"], ["eno1"], [])
     result = onboarding.init(tmp_path / "node.json5", node_id="control")
     data = load(tmp_path / "node.json5")
-    assert data["omr"]["interfaces"] == ["wlx1", "wlx2"]
+    # Every other NIC carries data, including NICs plugged in later.
+    assert data["omr"]["interfaces"] == "auto"
     assert data["omr"]["management_interfaces"] == ["eno1"]
     assert result["data_interfaces"] == ["wlx1", "wlx2"]
     with pytest.raises(ConfigError, match="already exists"):

@@ -48,7 +48,7 @@ class Links:
         self.state.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.saved=self.state/'resources.json'
         self.resources=json.loads(self.saved.read_text()) if self.saved.exists() else {}
-        self.carriers={};self.pid=None
+        self.carriers={};self.pid=None;self.vpn_paths=None
         self.key=root_file(self.settings['ssh']['identity_file'],True)
         self.known=root_file(self.settings['ssh']['known_hosts_file'])
         if not self.settings.get('include'):raise ValueError('approved interfaces are required')
@@ -69,7 +69,7 @@ class Links:
         records of a previous process are dropped and the NICs re-attached.
         A NIC removed from `include` (or now excluded) is no longer managed."""
         if self.pid!=pid:
-            self.carriers.clear();self.pid=pid
+            self.carriers.clear();self.pid=pid;self.vpn_paths=None
             owner=self.state/'qemu.json'
             previous=json.loads(owner.read_text()).get('pid') if owner.exists() else None
             if previous!=pid:self.resources={}
@@ -140,8 +140,38 @@ class Links:
                 guest_addresses=addresses,guest_gateways=gateways,
                 routed_dhcp=bool(self.routed.get(resource['interface']))))
         ready=any(r['carrier'] and r['guest_addresses'] for r in links)
+        try:self.sync_vpn_paths(links)
+        except (OSError,subprocess.SubprocessError) as error:
+            # Never let the VPN path list stop L2 reconciliation; retried next tick.
+            print('MQVPN path update failed: '+str(error),flush=True)
         return dict(state='L2_READY' if ready else 'L2_ADDRESS_PENDING',acquired_at=now,ttl_seconds=8,qemu_pid=pid,
                     links=links,scope='L2 addressing/carrier only; peer/VPN/ROS delivery is separate')
+
+    def sync_vpn_paths(self,links):
+        """Let a newly attached NIC join the shared MQVPN client.
+
+        The client opens paths only on the interfaces it starts with (it
+        re-adds those after an outage by itself).  When a guest NIC that it
+        does not know gets carrier, add it to the list and restart the client
+        once; names of removed NICs stay listed, so unplugging never restarts."""
+        names={r['guest_interface'] for r in links
+               if r['carrier'] and isinstance(r.get('guest_interface'),str)
+               and re.fullmatch(r'eth[1-9][0-9]?',r['guest_interface'])}
+        if not names:return
+        if self.vpn_paths is None:
+            p=subprocess.run(self.ssh+['uci -q get multipath_mqvpn.multipath.path'],
+                             capture_output=True,text=True,timeout=8)
+            if p.returncode:return  # runtime not installed yet; its installer writes the list
+            self.vpn_paths=set(p.stdout.split())
+        if names<=self.vpn_paths:return
+        wanted=sorted(self.vpn_paths|names,key=lambda n:int(n[3:]))[:8]  # MQVPN_MAX_PATHS
+        script=['uci -q delete multipath_mqvpn.multipath.path || true']
+        script+=['uci add_list multipath_mqvpn.multipath.path='+n for n in wanted]
+        script+=['uci commit multipath_mqvpn','/etc/init.d/multipath-mqvpn restart']
+        subprocess.run(self.ssh+['sh -s'],input='\n'.join(script)+'\n',text=True,
+                       capture_output=True,timeout=30,check=True)
+        print('MQVPN paths now '+' '.join(wanted),flush=True)
+        self.vpn_paths=set(wanted)
 
     @staticmethod
     def _write(path,value,mode):

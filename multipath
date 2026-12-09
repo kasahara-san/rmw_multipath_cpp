@@ -53,6 +53,39 @@ then /etc/rmw-multipath/node.json5.
 EOF
 }
 
+# Install missing Ubuntu packages for this PC (and for ROLE, if given).
+# sudo asks for the password in the terminal; nothing else is changed.
+ensure_packages() {
+  local role=${1:-} missing
+  if [[ ! -f /opt/ros/humble/setup.bash ]]; then
+    echo 'ERROR: ROS 2 Humble is not installed (/opt/ros/humble). Install it first:' >&2
+    echo '  https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html' >&2
+    exit 2
+  fi
+  missing=$(/usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
+from multipath.provision import missing_packages
+print(" ".join(missing_packages(sys.argv[2] or None)))' "$project/control" "$role")
+  [[ -n $missing ]] || return 0
+  echo "Installing required Ubuntu packages (sudo may ask for your password): $missing"
+  # shellcheck disable=SC2086
+  if ! sudo apt-get install -y --no-install-recommends $missing; then
+    sudo apt-get update && sudo apt-get install -y --no-install-recommends $missing || {
+      echo "ERROR: could not install: $missing" >&2
+      echo '  check the apt sources (ROS 2 packages come from packages.ros.org)' >&2
+      exit 2; }
+  fi
+}
+
+# node.role as written in node.json5 (empty while pairing has not decided it).
+written_role() {
+  /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
+from multipath.config import find_config
+import json5
+path = find_config(None)
+print(json5.loads(path.read_text()).get("node", {}).get("role", "") if path else "")' \
+    "$project/control" 2>/dev/null || true
+}
+
 launcher() {
   env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" python3 -m multipath.launcher "$@"
 }
@@ -81,6 +114,7 @@ case "$command" in
       esac
     done
     set -- "${init_args[@]}"
+    ensure_packages "$(written_role)"
     # Build on the first run, and again after `git pull` changed the sources.
     if ! /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
 from multipath.provision import build_stale
@@ -88,8 +122,16 @@ sys.exit(1 if build_stale() else 0)' "$project/control"; then
       bash "$project/bringup/install.sh"
     fi
     if ! launcher validate >/dev/null 2>&1; then
+      # The control PC is the one fact pairing cannot guess with several
+      # robots, so ask once (a terminal only; --role still works).
+      if [[ -t 0 && " $* " != *" --role "* ]]; then
+        read -r -p 'Is this the control PC (operator side, serves the robots)? [y/N] ' answer
+        [[ ${answer,,} == y* ]] && set -- "$@" --role server
+      fi
       launcher init "$@"
     fi
+    role=$(written_role)
+    [[ -z $role ]] || ensure_packages "$role"
     bash "$project/bringup/install-router-user-service.sh"
     systemctl --user restart rmw-multipath-router.service
     if $shell; then
@@ -116,6 +158,9 @@ EOF
     sub=${1:-}
     [[ $sub == code || $sub == add ]] || { echo 'usage: ./multipath pair code | pair add CODE' >&2; exit 2; }
     launcher pair "$@"
+    # Pairing decides the role: install what that role needs (the robot's
+    # SSH server lets the control PC run `sudo ./multipath omr` there).
+    [[ $sub != add ]] || ensure_packages "$(written_role)"
     if [[ $sub == add ]] && systemctl --user is-enabled rmw-multipath-router.service >/dev/null 2>&1; then
       systemctl --user restart rmw-multipath-router.service
       echo 'Router restarted with the new peer.'
@@ -136,7 +181,7 @@ EOF
     exec python3 "$project/bringup/provision-omr-router.py" "$@"
     ;;
   verify)
-    exec python3 "$project/tests/omr_two_pc_verify.py" "$@"
+    exec python3 "$project/tests/verify_robots.py" "$@"
     ;;
   validate|status)
     mapfile -t option < <(config_option "$@")

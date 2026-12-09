@@ -90,6 +90,99 @@ def code_digest():
     return digest.hexdigest()
 
 
+# Ubuntu packages, by role.  `multipath setup` / `pair add` install what is
+# missing with sudo; `multipath omr` / `omr-router` (already root) do it again.
+PACKAGES = {
+    None: ["ros-humble-zenoh-cpp-vendor", "python3-colcon-common-extensions", "python3-json5",
+           "patchelf", "build-essential", "cmake", "git", "openssh-client"],
+    "server": ["libevent-dev", "debootstrap", "systemd-container", "avahi-autoipd"],
+    "router": ["qemu-system-x86", "qemu-utils", "netcat-openbsd", "avahi-autoipd", "openssh-server"],
+}
+
+
+def missing_packages(role=None):
+    """Packages of PACKAGES[None] (and of ROLE) that dpkg does not report as installed."""
+    wanted = PACKAGES[None] + (PACKAGES.get(role, []) if role else [])
+    missing = []
+    for name in dict.fromkeys(wanted):
+        p = subprocess.run(["dpkg-query", "-W", "-f=${Status}", name],
+                           capture_output=True, text=True)
+        if p.returncode or "install ok installed" not in p.stdout:
+            missing.append(name)
+    return missing
+
+
+def ensure_packages(role):
+    """Install missing packages (as root), refreshing the package lists once if needed."""
+    missing = missing_packages(role)
+    if not missing:
+        return
+    print("~ installing missing packages: " + " ".join(missing), flush=True)
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    command = ["apt-get", "install", "-y", "--no-install-recommends", *missing]
+    if subprocess.run(command, env=env).returncode:
+        subprocess.run(["apt-get", "update"], env=env)
+        if subprocess.run(command, env=env).returncode:
+            raise SystemExit("ERROR: could not install " + " ".join(missing) +
+                             "; check the apt sources (ROS 2 Humble packages come from packages.ros.org)")
+
+
+def data_interfaces(omr, wired_only=False):
+    """(patterns for the root services, data NICs present now).
+
+    With omr.interfaces "auto" every physical NIC except the management NICs
+    carries data, including NICs plugged in later: the services get the
+    pattern "*" (they only ever take physical NICs).  An explicit list stays
+    exactly that list."""
+    if omr["interfaces"] != "auto":
+        return list(omr["interfaces"]), list(omr["interfaces"])
+    management = set(omr["management_interfaces"])
+    present = []
+    for path in sorted(Path("/sys/class/net").iterdir()):
+        if path.name in management or not (path / "device").exists():
+            continue
+        if (path / "type").read_text().strip() != "1":   # Ethernet-like only
+            continue
+        if "DEVTYPE=wwan" in (path / "uevent").read_text().split() or \
+                int((path / "flags").read_text(), 16) & 0x80:   # cellular modem / IFF_NOARP
+            continue
+        if wired_only and (path / "wireless").exists():
+            continue
+        present.append(path.name)
+    return ["*"], present
+
+
+def ensure_data_nics(interfaces):
+    """Data NICs must never take the default route (SSH/Internet stay on management).
+
+    NetworkManager profiles are fixed in place; a NIC outside NetworkManager
+    that holds a default route is reported, because it cannot be fixed safely."""
+    for name in interfaces:
+        connection = subprocess.run(["nmcli", "-g", "GENERAL.CONNECTION", "device", "show", name],
+                                    capture_output=True, text=True).stdout.strip()
+        if connection:
+            values = subprocess.run(["nmcli", "-g", "ipv4.never-default,ipv6.method,ipv6.never-default",
+                                     "connection", "show", connection],
+                                    capture_output=True, text=True).stdout.split()
+            ipv4, method, ipv6 = (values + ["", "", ""])[:3]
+            # IPv6 can only bring a default route when it is configured.
+            changes = [] if ipv4 == "yes" else ["ipv4.never-default", "yes"]
+            if method in ("auto", "dhcp", "manual") and ipv6 != "yes":
+                changes += ["ipv6.never-default", "yes"]
+            if not changes:
+                continue
+            run("nmcli", "connection", "modify", connection, *changes)
+            run("nmcli", "device", "reapply", name)
+            print(f"~ {name}: data NIC set to never take the default route", flush=True)
+            continue
+        routes = json.loads(subprocess.run(["ip", "-j", "route", "show", "default", "dev", name],
+                                           capture_output=True, text=True).stdout or "[]")
+        if routes:
+            raise SystemExit(f"ERROR: data NIC {name} holds a default route and is not managed by "
+                             f"NetworkManager. Remove the route (sudo ip route del default dev {name}) "
+                             "or list the NIC in omr.management_interfaces of node.json5")
+
+
 def build_stale():
     """Why the colcon build in install/ no longer matches this checkout, or None.
 
@@ -237,3 +330,80 @@ def protect_tree(path):
             continue
         os.chown(item, 0, 0)
         item.chmod(item.stat().st_mode & 0o700 | (0o700 if item.is_dir() else 0))
+
+
+# Saving node.json5 applies this PC's part of it (rmw-multipath-apply.path).
+# The watch runs root code from this repository, so it applies only while the
+# programs are the ones the user last ran with sudo: after `git pull` (or any
+# edit of bringup/ or control/) it waits for `sudo ./multipath omr` again.
+APPLY_STATE = Path("/var/lib/rmw-multipath-apply")
+APPLY_STATUS = APPLY_STATE / "status.json"
+APPLY_UNIT = "rmw-multipath-apply"
+_LOCK = None
+
+
+def exclusive():
+    """One provisioning run at a time (a manual run and the json5 watch)."""
+    global _LOCK
+    import fcntl
+    if _LOCK is None:
+        _LOCK = open("/run/rmw-multipath-apply.lock", "w")
+        try:
+            fcntl.flock(_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("~ waiting for another `multipath omr` run (or the node.json5 watch) to finish", flush=True)
+            fcntl.flock(_LOCK, fcntl.LOCK_EX)
+
+
+def file_sha256_or_none(path):
+    try:
+        return file_sha256(path)
+    except OSError:
+        return None
+
+
+def read_apply_status(path=None):
+    try:
+        return json.loads(Path(path or APPLY_STATUS).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def record_apply(config, state, message="", notes=(), path=None):
+    """Write the outcome of applying CONFIG (shown by `./multipath status`)."""
+    write(path or APPLY_STATUS, {
+        "state": state, "config": str(config), "config_sha256": file_sha256_or_none(config),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "message": message, "notes": list(notes)},
+        mode=0o644)
+    Path(path or APPLY_STATUS).parent.chmod(0o755)
+
+
+def watch_units(config, user, role, python="/usr/bin/python3"):
+    """The path and service units that apply CONFIG whenever it is saved."""
+    environment = " ".join(f'"{k}={v}"' for k, v in (
+        ("SUDO_UID", user.pw_uid), ("SUDO_GID", user.pw_gid), ("SUDO_USER", user.pw_name),
+        ("RMW_MULTIPATH_CONFIG_FILE", config)))
+    path_unit = (
+        "[Unit]\nDescription=Apply rmw_multipath node.json5 when it is saved\n\n"
+        f"[Path]\nPathChanged={config}\nUnit={APPLY_UNIT}.service\n\n"
+        "[Install]\nWantedBy=multi-user.target\n")
+    service = (
+        "[Unit]\nDescription=Apply this PC's part of rmw_multipath node.json5\n"
+        "After=network-online.target\n\n"
+        f"[Service]\nType=oneshot\nEnvironment={environment}\n"
+        f"ExecStart={python} {BRINGUP / 'apply-config.py'} --role {role}\n"
+        "TimeoutStartSec=1h\n")
+    return path_unit, service
+
+
+def install_config_watch(config, role):
+    """Install (or refresh) the watch; remember the code it may run."""
+    config = Path(config).resolve()
+    path_unit, service = watch_units(config, invoking_user(), role)
+    changed = write(f"/etc/systemd/system/{APPLY_UNIT}.path", path_unit, mode=0o644)
+    changed |= write(f"/etc/systemd/system/{APPLY_UNIT}.service", service, mode=0o644)
+    write(APPLY_STATE / "code.sha256", code_digest() + "\n", mode=0o644)
+    if changed:
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", f"{APPLY_UNIT}.path"], check=True, capture_output=True)
+    subprocess.run(["systemctl", "restart" if changed else "start", f"{APPLY_UNIT}.path"], check=True)

@@ -104,20 +104,15 @@ It is used like rmw_zenoh. A single PC needs no configuration file. To connect P
 
 **1. Prerequisites (once)**
 
-```bash
-# every PC
-sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf \
-  build-essential cmake git libevent-dev
-# control PC: OMR Server container
-sudo apt install debootstrap systemd-container
-# robot PC: OMR Router VM, and SSH so that the control PC can provision it
-sudo apt install qemu-system-x86 qemu-utils netcat-openbsd avahi-autoipd openssh-server
-```
+Install ROS 2 Humble (`/opt/ros/humble`). The commands below install everything else:
+
+- `./multipath setup` and `./multipath pair add` install the missing Ubuntu packages with `sudo apt-get install` (asking for your password); `omr` and `omr-router` check again for their role. When a requirement cannot be met they stop with an `ERROR` that names it.
+- The packages, for reference: every PC `ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf build-essential cmake git openssh-client`; control PC `libevent-dev debootstrap systemd-container avahi-autoipd`; robot PC `qemu-system-x86 qemu-utils netcat-openbsd avahi-autoipd openssh-server`.
 
 - The first build downloads rmw_zenoh, Zenoh and a Rust toolchain into `.deps/` (Internet access and about 6 GB of disk). The first `omr` also downloads the official OpenMPTCProuter image (checked against a pinned SHA-256) and Debian for the server container.
-- Prepare one NIC per data path and set `ipv4.never-default yes`. IPv4 link-local assigns the addresses automatically. See [Preparing data paths](#preparing-data-paths).
+- Prepare one NIC per data path. The default `omr.interfaces: "auto"` uses every one of them, IPv4 link-local assigns the addresses, and `omr` sets `ipv4.never-default` on them. See [Preparing data paths](#preparing-data-paths).
 - Keep one management NIC (SSH/Internet) on each PC. The control PC must be able to `ssh` to each robot PC through it as the robot's ROS user; a password is fine (it is asked once per robot). The robot's ROS user needs `sudo`.
-- Clone this repository at the same path on every PC, or check `peers[].ssh.repository` after pairing.
+- The repository can be at any path on each PC: the pairing code carries it (`peers[].ssh.repository`).
 
 **2. Build and pair (every PC, as the ROS user)**
 
@@ -127,7 +122,7 @@ sudo apt install qemu-system-x86 qemu-utils netcat-openbsd avahi-autoipd openssh
 ./multipath pair add CODE    # paste the other PC's code (either order)
 ```
 
-On the control PC, `pair add` each robot's code; on each robot, `pair add` the control PC's code. With several robots, run `./multipath setup --role server` on the control PC first (see [Connecting several robots](#connecting-several-robots)).
+On the control PC, `pair add` each robot's code; on each robot, `pair add` the control PC's code. In a terminal, `setup` asks whether this PC is the control PC; answer yes there (or pass `--role server`), which matters with several robots (see [Connecting several robots](#connecting-several-robots)).
 
 `setup` writes one managed block at the end of `~/.bashrc`. Every new terminal then uses rmw_multipath_cpp and the `ros_domain_id` of `node.json5` (or run `source ~/.bashrc`).
 
@@ -153,15 +148,19 @@ This one command sets up the control PC and then every robot in `peers` over SSH
 
 - The first run takes about 15 minutes (MQVPN build, image download, VM boot). It may ask for each robot's SSH and sudo password.
 - It ends with a JSON summary; every robot must show `"ready": true`. If a robot fails, the others are still set up; fix the reported problem and rerun.
-- It is safe to rerun: what is already running with the same settings is left alone. **Rerun it after changing `node.json5` (paths, classes, robots) or after `git pull`** (it rebuilds `install/` when the sources changed; `./multipath setup` does too).
+- It is safe to rerun: what is already running with the same settings is left alone.
+- **After this first run, saving `node.json5` applies it by itself**, on the PC whose file you saved, a few seconds after saving (`rmw-multipath-apply.path`, installed by `omr`). The result is `config_apply` in `./multipath status`: `applied`, `invalid` (with the error; nothing was changed), `failed` (with the last messages), or `blocked`. A file that is shared, such as `communication`, is saved on every PC as before.
+- Rerun `sudo ./multipath omr` only: after adding a robot (`config_apply` names it), after `git pull` (the watch is `blocked` until then, because it runs root code from the repository; `omr` rebuilds `install/` when the sources changed), or when a robot could not be reached.
 - A robot that cannot be reached over SSH gets its enrollment file in `~/rmw-multipath-bundles/<robot>.tar` on the control PC. Copy it to the robot as `~/.cache/rmw_multipath/omr-bundle.tar` (mode 0600) and run `sudo ./multipath omr-router` there.
 
 **4. Check**
 
 ```bash
 ./multipath status           # every PC: Router and path status
-./multipath verify           # control PC: functional and load test (drives the robot PC over SSH)
+./multipath verify           # control PC: Topic / Service / Action with every robot (over SSH)
 ```
+
+`verify` starts a test server on each robot over SSH and checks reliable, Transient Local and best-effort Topics, a Service and an Action. Its test topics are `/multipath_test/*`, so it needs a `communication` without `rules` (unlisted traffic allowed).
 
 **5. Use**
 
@@ -190,8 +189,8 @@ Link-local addresses are added alongside any DHCP or static address. DHCP or sta
 
 ### What every data NIC needs
 
-1. **It is listed in `omr.interfaces`** (both PCs). Only Ethernet-type NICs listed there (wired, USB-Ethernet, Wi-Fi) get a link-local address.
-2. **No default route (`ipv4.never-default yes`).** An interface with a default route is treated as management (SSH/Internet): it gets no link-local address and never carries ROS traffic. DHCP normally hands out a default route together with the address, so DHCP paths need this setting.
+1. **It is selected by `omr.interfaces`** (both PCs). The default `"auto"` takes every physical Ethernet-type NIC (wired, USB-Ethernet, and on the control PC also Wi-Fi) except `omr.management_interfaces` and cellular modems. The robot takes wired NICs only, because the OMR VM bridges wired NICs. A NIC plugged in later joins by itself, and one that is unplugged leaves; plugging it back in restores the path. An explicit list of NIC names takes only those.
+2. **No default route (`ipv4.never-default yes`).** An interface with a default route is treated as management (SSH/Internet): it gets no link-local address and never carries ROS traffic. DHCP normally hands out a default route together with the address. `omr` and the address service set `never-default` for you on NetworkManager connections; a data NIC outside NetworkManager that holds a default route stops `omr` with an `ERROR`.
 
 | Kind of path | Link-local | DHCP / static | `never-default yes` |
 |---|---|---|---|
@@ -241,11 +240,11 @@ To test one path, `ping` the peer NIC's link-local address (run `ip -br addr` on
 
 ### Updating node.json5
 
-- `omr.interfaces`: list all data NIC names (both PCs).
+- `omr.interfaces`: nothing to do with `"auto"`. With an explicit list, list every data NIC name (both PCs).
 - `peers[].addresses`: the **peer's** DHCP or static IPs. Optional with the default `omr.discovery: multicast`; required with `static`, and link-local addresses cannot be listed.
 - `application_address`: the address inside the OMR tunnel. Do not change it when paths change.
 
-After changing paths, rerun `sudo ./multipath omr` on the control PC. It rewrites the generated files on every PC, including the robot NIC lists, from `node.json5`.
+Saving `node.json5` applies it on that PC (see step 3 of [Getting started](#getting-started)); with `"auto"`, adding or removing a NIC needs no edit at all.
 
 ## Connecting several robots
 
@@ -284,7 +283,7 @@ After adding or removing a robot, edit `peers` (or `pair add`), then rerun `sudo
 - At most 32 robots per control PC, and at most 8 paths per MQVPN server.
 - If two robots happen to pick the same link-local address for a path, that path is not admitted (Avahi prevents duplicates within one network).
 - Cellular paths (LTE, 5G) are routed through carrier NAT rather than shared at L2. The parts exist (robot-side routed paths, `routed_dhcp`, and a control-side ingress, `routed_ingress`), but `omr` does not configure them yet, and the control room needs an address the robots can reach (for example a fixed IP).
-- `./multipath verify` currently checks the control PC with one robot.
+- `./multipath verify` checks the robots one after another.
 - Several robots have been tested on hardware with two robots on wired L2 switches.
 
 ## Parameters
@@ -330,7 +329,7 @@ The configuration is looked up in this order and the first file found is used: `
 
 | Key | Values | Effect |
 |---|---|---|
-| `interfaces` | `"auto"` / array of NIC names | paths that carry data. `auto` uses NICs that are up and have an IP address. **Change this when the paths change** |
+| `interfaces` | `"auto"` (default) / array of NIC names | paths that carry data. `auto`: every physical NIC except `management_interfaces` and cellular modems (robot: wired only); NICs plugged in later join by themselves. A list takes only the named NICs |
 | `management_interfaces` | array of NIC names | paths never used for ROS traffic (SSH/Internet) |
 | `discovery` | `multicast` (default) / `static` | how the peer is found. `static` uses only `peers[].addresses` |
 | `application_address` | IPv4 address (e.g. `10.249.0.1`) | this PC's address inside the OMR tunnel |
@@ -429,7 +428,7 @@ These keys are accepted without error but do not change behavior in this version
 
 Every field, annotated: [examples/reference.json5](examples/reference.json5).
 
-After a change, run `./multipath validate` and restart the Router. If you changed paths or OMR-related items (`omr`, adding or removing classes), rerun `sudo ./multipath omr` on the control PC.
+Saving `node.json5` applies it on that PC, including the Router, once `sudo ./multipath omr` has run (`./multipath status` shows the outcome as `config_apply`). `./multipath validate` checks a file without applying it. A new robot in `peers` still needs `sudo ./multipath omr` on the control PC.
 
 ## Manual root enrollment
 
@@ -474,10 +473,10 @@ Configuration apply is transactional across generated files, routing, traffic co
 
 ```bash
 python3 -m pytest            # unit tests, no network changes
-./multipath verify           # control PC: two-PC functional, filtering, load and DSCP check
+./multipath verify           # control PC: Topic / Service / Action with every robot
 ```
 
-`verify` drives the robot PC over SSH and needs `sudo -n` (tcpdump and container counters) on both PCs while it runs.
+`tests/omr_two_pc_verify.py` is the development check for one robot: load per class, per-path bytes and DSCP. It expects the `/multipath_test/*` rules of the verification policy, names the capture NICs with `--interfaces` and the robot with `--robot`, and needs `sudo -n` on both PCs.
 
 ## Documentation
 

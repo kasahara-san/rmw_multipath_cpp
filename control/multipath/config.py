@@ -393,7 +393,8 @@ def validate(source):
         elif DEFAULT_CLASS in classes:
             defaults["class"] = DEFAULT_CLASS
         elif communication["unlisted"] == "allow":
-            raise ConfigError("communication.defaults.class selects the class of unlisted traffic")
+            raise ConfigError("communication.defaults.class is needed: name the class that carries "
+                              "the topics not listed in rules (one of " + ", ".join(sorted(classes)) + ")")
     used_ports = set()
     for offset, (name, settings) in enumerate(sorted(classes.items())):
         _identifier(name, "communication class")

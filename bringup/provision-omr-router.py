@@ -235,12 +235,12 @@ def wait_for_links(interfaces, since):
                      'check `systemctl status multipath-omr-links` and the cables')
 
 
-def bootstrap_rows(data, control_peer_id):
+def bootstrap_rows(data, control_peer_id, interfaces):
     """Control PC addresses from node.json5 that a local data NIC can reach directly."""
     listing = json.loads(subprocess.run(['ip', '-j', 'address', 'show'], capture_output=True,
                                         text=True, check=True).stdout)
     networks = [(row['ifname'], ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}").network)
-                for row in listing if row.get('ifname') in data['omr']['interfaces']
+                for row in listing if row.get('ifname') in interfaces
                 for a in row.get('addr_info', []) if a.get('family') == 'inet']
     rows = []
     for address in data['peers'][0]['addresses']:
@@ -257,6 +257,7 @@ def bootstrap_rows(data, control_peer_id):
 def main():
     if os.geteuid():
         raise SystemExit('run with sudo: sudo ./multipath omr-router')
+    p.exclusive()
     p.ensure_build()
     path = find_config(None)
     if path is None:
@@ -270,13 +271,14 @@ def main():
                          'on the control PC run `sudo ./multipath omr`')
     if len(data['peers']) != 1:
         raise SystemExit('pair this robot with its control PC first: ./multipath pair add <control code>')
-    interfaces, management = data['omr']['interfaces'], data['omr']['management_interfaces']
-    if interfaces == 'auto' or management == 'auto':
-        raise SystemExit('node.json5 needs explicit omr.interfaces; rerun `./multipath setup`')
-    for program in ('qemu-system-x86_64', 'qemu-img', 'qemu-nbd', 'ssh', 'ssh-keygen', 'nc', 'avahi-autoipd', 'gcc'):
-        if not shutil.which(program):
-            raise SystemExit(f'missing {program}: sudo apt install qemu-system-x86 qemu-utils '
-                             'openssh-client netcat-openbsd avahi-autoipd build-essential')
+    management = data['omr']['management_interfaces']
+    if management == 'auto' or not management:
+        raise SystemExit('node.json5 needs omr.management_interfaces (the NIC for SSH and Internet); '
+                         'rerun `./multipath setup`')
+    # The OMR VM bridges wired NICs only; "auto" also takes NICs plugged in later.
+    patterns, interfaces = p.data_interfaces(data['omr'], wired_only=True)
+    p.ensure_packages('router')
+    p.ensure_data_nics(interfaces)
     peer = data['peers'][0]
     if 'mpquic' not in peer['transports']:
         raise SystemExit('the OMR Router carries the control PC over MQVPN; keep mpquic in peers[].transports')
@@ -300,9 +302,10 @@ def main():
 
     log('1/6 link-local addressing of the data NICs')
     p.write('/etc/multipath/addressing.input.json', {
-        'include': interfaces, 'exclude': [], 'management_interfaces': management, 'dhcp': False,
+        'include': patterns, 'exclude': [], 'management_interfaces': management, 'dhcp': False,
         'table_start': 60100, 'table_end': 60115, 'rule_priority_start': 16100,
-        'allow_default_route_interfaces': [], 'networkmanager_autoconnect': True})
+        'allow_default_route_interfaces': [], 'networkmanager_autoconnect': True,
+        'data_never_default': True})
     p.ensure('multipath-addresses', 'install-addresses.py', '/etc/multipath/addressing.input.json',
              '/etc/multipath/addressing.json')
 
@@ -313,7 +316,7 @@ def main():
 
     log('3/6 attaching the data NICs to the appliance')
     p.write('/etc/multipath/omr-links.input.json', {
-        'include': interfaces, 'exclude': management, 'qemu_unit': VM_UNIT,
+        'include': patterns, 'exclude': management, 'qemu_unit': VM_UNIT,
         'qemu_uid': user.pw_uid, 'qemu_executable': '/usr/bin/qemu-system-x86_64',
         'qemu_monitor': str(VM_STATE / 'monitor.sock'),
         'address_status': '/run/multipath-addresses/status.json',
@@ -336,7 +339,7 @@ def main():
                       'ca_file': str(PKI / 'ca.crt'), 'certificate_file': str(PKI / 'peer.crt'),
                       'private_key_file': str(PKI / 'peer.key'),
                       'approved_peer_ids': [control_peer_id],
-                      'bootstrap': bootstrap_rows(data, control_peer_id)},
+                      'bootstrap': bootstrap_rows(data, control_peer_id, interfaces)},
         'state_directory': '/var/lib/multipath-peer-network',
         'runtime_status': '/run/multipath-peer-network/status.json',
         'l2_profile': '/etc/multipath/omr-links.json', 'l2_status': '/run/multipath-omr-links/status.json',
@@ -385,6 +388,8 @@ def main():
             'protocol_control': {'peer_profile': '/etc/multipath/peer-network.json',
                                  'peer_status': '/run/multipath-peer-network/status.json'}}}}}}})
     p.enroll(str(path))
+    p.record_apply(path, 'applied')
+    p.install_config_watch(path, 'router')
     print(json.dumps({'omr_router': VM_UNIT, 'control': peer['id'], 'mpquic': runtime,
                       'next': 'on the control PC: ./multipath status'}, indent=2))
 

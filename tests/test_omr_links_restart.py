@@ -41,3 +41,28 @@ def test_nics_no_longer_included_are_forgotten(tmp_path):
     (tmp_path / 'qemu.json').write_text('{"pid": 100}')
     worker.forget_stale(100)
     assert set(worker.resources) == {'mpaaa'}
+
+
+def test_a_new_guest_nic_joins_the_vpn_paths_once(monkeypatch):
+    from multipath import omr_links
+    worker = omr_links.Links.__new__(omr_links.Links)
+    worker.ssh = ['ssh', 'vm']; worker.vpn_paths = None
+    sent = []
+    class Done:
+        def __init__(self, stdout='', returncode=0):
+            self.stdout, self.returncode = stdout, returncode
+    def run(argv, **kwargs):
+        sent.append((argv[-1], kwargs.get('input')))
+        return Done("eth1 eth2\n") if 'uci -q get' in argv[-1] else Done()
+    monkeypatch.setattr(omr_links.subprocess, 'run', run)
+    link = lambda name, up=True: {'guest_interface': name, 'carrier': up}
+    worker.sync_vpn_paths([link('eth1'), link('eth2')])
+    assert len(sent) == 1                       # read the list, nothing to add
+    worker.sync_vpn_paths([link('eth1'), link('eth2', False), link('eth10')])
+    script = sent[-1][1]
+    assert 'add_list multipath_mqvpn.multipath.path=eth10' in script
+    assert script.index('path=eth2') < script.index('path=eth10')   # unplugged names stay
+    assert '/etc/init.d/multipath-mqvpn restart' in script
+    count = len(sent)
+    worker.sync_vpn_paths([link('eth1'), link('eth10')])
+    assert len(sent) == count                   # known names never restart the VPN

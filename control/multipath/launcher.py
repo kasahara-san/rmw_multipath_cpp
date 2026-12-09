@@ -825,7 +825,12 @@ def run_router(config_file, argv0):
 
 
 def status(config_file):
-    data = load(config_file)
+    try:
+        data = load(config_file)
+    except ConfigError as error:
+        # A broken save: still show what the watch made of it.
+        return {"config_error": str(error), "config_apply": _config_apply(config_file),
+                "observed_at": time.time()}
     try:
         omr = _request(data["omr"]["control_socket"], "status", {
             "node_id": data["node"]["id"], "config_fingerprint": None,
@@ -843,7 +848,24 @@ def status(config_file):
     except (OSError, ValueError, RuntimeError) as error:
         publication = {"state": "STOPPED", "error": str(error)}
     return {"node_id": data["node"]["id"], "router": publication, "omr": omr,
-            "observed_at": time.time()}
+            "config_apply": _config_apply(config_file), "observed_at": time.time()}
+
+
+def _config_apply(config_file, status_file=None):
+    """How the last save of node.json5 was applied (rmw-multipath-apply.service)."""
+    from . import provision
+    from .config import find_config
+    status = provision.read_apply_status(status_file)
+    if status is None:
+        return {"state": "NOT_INSTALLED",
+                "hint": "run `sudo ./multipath omr` (control PC) once; afterwards saving "
+                        "node.json5 applies it on its own"}
+    path = find_config(config_file)
+    if path is not None and str(path) == status.get("config") and status.get("state") != "applying":
+        if provision.file_sha256_or_none(path) != status.get("config_sha256"):
+            status = dict(status, state="pending",
+                          message="node.json5 changed after this; it is applied a few seconds after saving")
+    return status
 
 
 def run_plain_router(argv0):

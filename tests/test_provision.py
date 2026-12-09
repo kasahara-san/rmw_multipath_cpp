@@ -43,3 +43,63 @@ def test_build_is_current_until_a_source_changes(tmp_path, monkeypatch):
     later = (root/'install/.built').stat().st_mtime + 10
     os.utime(root/'ros2_ws/src/pkg/router.cpp', (later, later))
     assert p.build_stale() == 'the C++ sources changed'
+
+
+class Completed:
+    def __init__(self, stdout='', returncode=0):
+        self.stdout, self.returncode = stdout, returncode
+
+
+def test_missing_packages_follow_the_role(monkeypatch):
+    installed = {'git', 'cmake', 'qemu-utils'}
+    def fake(argv, **kwargs):
+        name = argv[-1]
+        return Completed('install ok installed' if name in installed else '', 0 if name in installed else 1)
+    monkeypatch.setattr(p.subprocess, 'run', fake)
+    common = p.missing_packages()
+    assert 'git' not in common and 'python3-json5' in common and 'openssh-server' not in common
+    robot = p.missing_packages('router')
+    assert 'openssh-server' in robot and 'qemu-utils' not in robot and 'debootstrap' not in robot
+    assert 'debootstrap' in p.missing_packages('server')
+
+
+def test_data_nics_never_take_the_default_route(monkeypatch):
+    calls = []
+    def fake(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[:3] == ['nmcli', '-g', 'GENERAL.CONNECTION']:
+            return Completed({'enx1': 'wired-1\n', 'enx2': 'wired-2\n', 'usb0': ''}[argv[-1]])
+        if argv[:2] == ['nmcli', '-g']:
+            return Completed('yes\ndisabled\nno\n' if argv[-1] == 'wired-2' else 'no\nauto\nno\n')
+        if argv[:2] == ['ip', '-j']:
+            return Completed('[{"dst": "default"}]')
+        return Completed()
+    monkeypatch.setattr(p.subprocess, 'run', fake)
+    import pytest
+    with pytest.raises(SystemExit, match='usb0 holds a default route'):
+        p.ensure_data_nics(['enx1', 'enx2', 'usb0'])
+    modified = [c for c in calls if c[:3] == ['nmcli', 'connection', 'modify']]
+    assert modified == [['nmcli', 'connection', 'modify', 'wired-1',
+                         'ipv4.never-default', 'yes', 'ipv6.never-default', 'yes']]
+    assert ['nmcli', 'device', 'reapply', 'enx1'] in calls
+
+
+def test_auto_interfaces_cover_later_nics(tmp_path, monkeypatch):
+    net = tmp_path/'net'
+    for name, wireless in [('eno1', False), ('enx1', False), ('wlp1', True), ('veth0', False),
+                           ('wwan0', False)]:
+        (net/name).mkdir(parents=True)
+        (net/name/'type').write_text('1\n')
+        (net/name/'uevent').write_text('DEVTYPE=wwan\n' if name == 'wwan0' else 'INTERFACE=%s\n' % name)
+        (net/name/'flags').write_text('0x1082\n' if name == 'wwan0' else '0x1003\n')
+        if name != 'veth0':
+            (net/name/'device').mkdir()
+        if wireless:
+            (net/name/'wireless').mkdir()
+    real = p.Path
+    monkeypatch.setattr(p, 'Path', lambda value: net if value == '/sys/class/net' else real(value))
+    omr = {'interfaces': 'auto', 'management_interfaces': ['eno1']}
+    assert p.data_interfaces(omr) == (['*'], ['enx1', 'wlp1'])
+    assert p.data_interfaces(omr, wired_only=True) == (['*'], ['enx1'])
+    fixed = {'interfaces': ['enx1'], 'management_interfaces': ['eno1']}
+    assert p.data_interfaces(fixed) == (['enx1'], ['enx1'])

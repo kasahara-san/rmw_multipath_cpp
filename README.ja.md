@@ -104,20 +104,15 @@ rmw_zenoh と同じ使い方です。1台だけなら設定ファイルは不要
 
 **① 事前準備（初回のみ）**
 
-```bash
-# すべてのPC
-sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf \
-  build-essential cmake git libevent-dev
-# 管制PC：OMR Serverのコンテナ用
-sudo apt install debootstrap systemd-container
-# ロボットPC：OMR RouterのVM用と、管制PCから構築するためのSSH
-sudo apt install qemu-system-x86 qemu-utils netcat-openbsd avahi-autoipd openssh-server
-```
+ROS 2 Humble（`/opt/ros/humble`）を入れておきます。それ以外は下のコマンドが入れます。
+
+- `./multipath setup` と `./multipath pair add` が、足りないUbuntuパッケージを `sudo apt-get install` で入れます（パスワードを聞かれます）。`omr` と `omr-router` も役割に応じてもう一度確かめます。満たせない要件があれば、その名前を示した `ERROR` で止まります。
+- 参考までにパッケージは次のとおりです。全PC `ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf build-essential cmake git openssh-client`、管制PC `libevent-dev debootstrap systemd-container avahi-autoipd`、ロボットPC `qemu-system-x86 qemu-utils netcat-openbsd avahi-autoipd openssh-server`。
 
 - 初回のビルドでは、rmw_zenoh・Zenoh・Rustツールチェーンを `.deps/` に取得します（インターネット接続と約6GBの空きが必要）。初回の `omr` では、公式のOpenMPTCProuterイメージ（固定したSHA-256で検証）と、サーバ用コンテナのDebianも取得します。
-- データ用の回線ごとにNICを1つ用意し、`ipv4.never-default yes` にします。アドレスはIPv4 Link-Localで自動で付きます。詳しくは「[データ用回線の準備](#データ用回線の準備)」を見てください。
+- データ用の回線ごとにNICを1つ用意します。既定の `omr.interfaces: "auto"` がそれらをすべて使い、アドレスはIPv4 Link-Localで自動で付き、`ipv4.never-default` も `omr` が設定します。詳しくは「[データ用回線の準備](#データ用回線の準備)」を見てください。
 - 各PCに管理用のNIC（SSH・インターネット用）を1つ残します。管制PCから、そのNIC経由で各ロボットPCのROSユーザに `ssh` できる必要があります。パスワード認証でも構いません（ロボットごとに1回だけ聞かれます）。ロボットPCのROSユーザには `sudo` 権限が必要です。
-- リポジトリは全PCで同じパスに置きます。違う場合は、ペアリング後に `peers[].ssh.repository` を確認します。
+- リポジトリは各PCのどのパスに置いてもかまいません。ペアリングコードがその場所を伝えます（`peers[].ssh.repository`）。
 
 **② ビルドとペアリング（すべてのPC、ROSを使うユーザで）**
 
@@ -127,7 +122,7 @@ sudo apt install qemu-system-x86 qemu-utils netcat-openbsd avahi-autoipd openssh
 ./multipath pair add CODE    # 相手のPCのコードを貼る（順番はどちらが先でもよい）
 ```
 
-管制PCでは各ロボットのコードを、各ロボットでは管制PCのコードを `pair add` します。ロボットが複数台なら、先に管制PCで `./multipath setup --role server` を実行します（「[建設機械を複数台つなぐ](#建設機械を複数台つなぐ)」を参照）。
+管制PCでは各ロボットのコードを、各ロボットでは管制PCのコードを `pair add` します。`setup` は端末で実行すると、このPCが管制PCかどうかを聞きます。管制PCでは yes と答えます（または `--role server` を付けます）。ロボットが複数台のときに大事です（「[建設機械を複数台つなぐ](#建設機械を複数台つなぐ)」を参照）。
 
 `setup` は `~/.bashrc` の末尾に管理用のブロックを1つ書きます。以後は新しく開いた端末がそのまま rmw_multipath_cpp と `node.json5` の `ros_domain_id` を使います（開いている端末では `source ~/.bashrc`）。
 
@@ -153,15 +148,19 @@ sudo ./multipath omr
 
 - 初回は15分ほどかかります（MQVPNのビルド、イメージの取得、VMの起動）。ロボットごとにSSHとsudoのパスワードを聞かれることがあります。
 - 最後にJSONの要約が出ます。すべてのロボットが `"ready": true` になっていれば完了です。失敗したロボットがあっても他のロボットの構築は続きます。表示された問題を直して再実行します。
-- 何度実行しても安全です。同じ設定で動いているものはそのままにします。**`node.json5` を変えたとき（回線、クラス、ロボットの増減）や `git pull` の後は再実行します**（ソースが変わっていれば `install/` を作り直します。`./multipath setup` も同じです）。
+- 何度実行しても安全です。同じ設定で動いているものはそのままにします。
+- **この初回の後は、`node.json5` を保存するだけで反映されます。** 保存したPCで、保存の数秒後に反映します（`omr` が入れる `rmw-multipath-apply.path`）。結果は `./multipath status` の `config_apply` に出ます。`applied`（反映済み）、`invalid`（エラー内容つき。何も変えていません）、`failed`（最後のメッセージつき）、`blocked` のいずれかです。`communication` のように全PCで共通の項目は、これまでどおり全PCで保存します。
+- `sudo ./multipath omr` の再実行が要るのは次の場合だけです。ロボットを追加したとき（`config_apply` がそのロボットを示します）、`git pull` の後（リポジトリのコードをrootで動かすため、それまで `blocked` になります。ソースが変わっていれば `omr` が `install/` を作り直します）、SSHで届かなかったロボットがあるとき。
 - SSHで届かないロボットの分は、管制PCの `~/rmw-multipath-bundles/<ロボット>.tar` に登録ファイルが残ります。これをロボットの `~/.cache/rmw_multipath/omr-bundle.tar`（モード0600）にコピーし、そこで `sudo ./multipath omr-router` を実行します。
 
 **④ 確認**
 
 ```bash
 ./multipath status           # すべてのPC：Routerと回線の状態
-./multipath verify           # 管制PC：機能と負荷の試験（ロボットPCはSSHで操作）
+./multipath verify           # 管制PC：全ロボットとのTopic・Service・Action（SSHで操作）
 ```
+
+`verify` は各ロボットにSSHで試験用サーバを起動し、Reliable・Transient Local・Best EffortのTopic、Service、Actionを確かめます。試験用のトピックは `/multipath_test/*` なので、`rules` のない `communication`（リストにない通信を許可）で実行します。
 
 **⑤ 使う**
 
@@ -190,8 +189,8 @@ DHCPや固定IPのアドレスがあっても、Link-Localのアドレスはそ�
 
 ### NICごとに必要なこと
 
-1. **そのNICを `omr.interfaces` に書くこと**（両方のPC）。Link-Localが付くのは、ここに書いたEthernet系のNIC（有線、USB-Ethernet、Wi-Fi）だけです。
-2. **そのNICにデフォルトルートがないこと（`ipv4.never-default yes`）。** デフォルトルートを持つNICは管理用（SSH・インターネット）とみなされ、Link-Localも付かず、ROSの通信にも使われません。DHCPはふつうIPと一緒にデフォルトルートも配るので、DHCPの回線ではこの設定が必要です。
+1. **そのNICが `omr.interfaces` で選ばれていること**（両方のPC）。既定の `"auto"` は、`omr.management_interfaces` と携帯回線のモデムを除く、すべての物理的なEthernet系NIC（有線、USB-Ethernet、管制PCではWi-Fiも）を使います。ロボットは有線NICだけです（OMRのVMが有線NICをブリッジするため）。後から挿したNICは自動で加わり、抜いたNICは外れ、挿し直せば回線が戻ります。NIC名を並べた配列にすると、そのNICだけを使います。
+2. **そのNICにデフォルトルートがないこと（`ipv4.never-default yes`）。** デフォルトルートを持つNICは管理用（SSH・インターネット）とみなされ、Link-Localも付かず、ROSの通信にも使われません。DHCPはふつうIPと一緒にデフォルトルートも配ります。NetworkManagerの接続には `omr` とアドレス用サービスが `never-default` を自動で設定します。NetworkManager以外で管理されていてデフォルトルートを持つデータ用NICがあると、`omr` は `ERROR` で止まります。
 
 | 回線の種類 | Link-Local | DHCP・固定IP | `never-default yes` |
 |---|---|---|---|
@@ -241,11 +240,11 @@ cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレス�
 
 ### node.json5 への反映
 
-- `omr.interfaces`：データ用のNIC名をすべて書きます（両方のPC）。
+- `omr.interfaces`：`"auto"` なら何もしません。配列で書いた場合は、データ用のNIC名をすべて書きます（両方のPC）。
 - `peers[].addresses`：**相手PCの**DHCP・固定IPを書きます。`omr.discovery` が既定の `multicast` なら省略できます。`static` のときは必須で、Link-Localのアドレスは書けません。
 - `application_address`：OMRトンネル内のアドレスです。回線を変えても書き換えません。
 
-回線を変えたら、管制PCで `sudo ./multipath omr` を再実行します。ロボットのNIC一覧も含め、全PCの生成物を `node.json5` から作り直します。
+`node.json5` は保存すればそのPCで反映されます（「[起動手順](#起動手順)」の③）。`"auto"` なら、NICの追加・削除で書き換えるものはありません。
 
 ## 建設機械を複数台つなぐ
 
@@ -284,7 +283,7 @@ cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレス�
 - 1台の管制PCにつなげる建設機械は32台までです。MQVPNサーバ1つあたりの経路は8本までです。
 - 経路のLink-Localアドレスが2台の建設機械で偶然重なると、その経路は受け入れません（同じネットワーク上ではAvahiが重複を防ぎます）。
 - LTE・5Gなどの携帯網は、L2でつながらずキャリアのNATを越えるため、共有ネットワークとは扱いが違います。建設機械側のルーティングされた経路（`routed_dhcp`）と管制PC側の受け口（`routed_ingress`）の部品はありますが、`omr` はまだ自動で設定しません。管制室側に、建設機械から到達できるアドレス（固定IPなど）も必要です。
-- `./multipath verify` は、今のところ管制PCと建設機械1台の組を検証します。
+- `./multipath verify` は建設機械を1台ずつ順に検証します。
 - 複数台の実機検証は、建設機械2台と有線のL2スイッチで行いました。
 
 ## パラメータ
@@ -330,7 +329,7 @@ cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレス�
 
 | キー | 選択肢 | 効果 |
 |---|---|---|
-| `interfaces` | `"auto"` / NIC名の配列 | データを流す回線。`auto` はリンクアップしていてIPアドレスを持つNICを使う。**回線を変えたらここを直す** |
+| `interfaces` | `"auto"`（既定）/ NIC名の配列 | データを流す回線。`auto`：`management_interfaces` と携帯回線のモデムを除くすべての物理NIC（ロボットは有線だけ）。後から挿したNICも自動で加わる。配列なら書いたNICだけ |
 | `management_interfaces` | NIC名の配列 | ROSの通信には絶対に使わない回線（SSH・インターネット用） |
 | `discovery` | `multicast`（既定） / `static` | 相手の探し方。`static` は `peers[].addresses` だけを使う |
 | `application_address` | IPv4アドレス（例: `10.249.0.1`） | OMRトンネル内での自分のアドレス |
@@ -429,7 +428,7 @@ communication: {
 
 全項目に注釈を付けた見本は [examples/reference.json5](examples/reference.json5) です。
 
-設定を変えたら `./multipath validate` で確認し、Routerを再起動します。回線やOMRに関わる項目（`omr`、クラスの追加・削除）を変えた場合は、管制PCで `sudo ./multipath omr` を再実行します。
+`sudo ./multipath omr` を一度実行した後は、`node.json5` を保存すればRouterも含めてそのPCで反映されます（結果は `./multipath status` の `config_apply`）。`./multipath validate` は反映せずにファイルを確かめます。`peers` に新しいロボットを加えたときだけは、管制PCで `sudo ./multipath omr` が要ります。
 
 ## rootでの手動登録
 
@@ -474,10 +473,10 @@ sudo bash bringup/install-omr-agent.sh \
 
 ```bash
 python3 -m pytest            # 単体テスト（ネットワークは変更しない）
-./multipath verify           # 管制PC: 2台をまたぐ機能・遮断・負荷・DSCPの検証
+./multipath verify           # 管制PC: 全ロボットとのTopic・Service・Action
 ```
 
-`verify` はロボットPCをSSHで操作し、実行中は両方のPCで `sudo -n`（tcpdumpとコンテナ内カウンタの読み取り）が必要です。
+`tests/omr_two_pc_verify.py` は開発用の1台向け検証です（クラスごとの負荷、回線ごとのバイト数、DSCP）。検証用ポリシーの `/multipath_test/*` のルールを前提とし、キャプチャするNICを `--interfaces`、ロボットを `--robot` で指定し、両方のPCで `sudo -n` が必要です。
 
 ## 文書
 

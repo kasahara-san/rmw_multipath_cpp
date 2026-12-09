@@ -106,9 +106,17 @@ def main():
     sys.path.insert(0, str(ROOT/"control"))
     from multipath.omr_links import Links, root_file
     links = Links(root_file(settings["l2_profile"], True))
-    l2 = json.loads(root_file(links.settings["runtime_status"]).read_text())
-    guest_interfaces = sorted({r["guest_interface"] for r in l2["links"]
-                               if r.get("carrier") and r.get("guest_interface")})
+    # The L2 reconciler rewrites its status every two seconds; a just
+    # restarted reconciler or a VPN path change can leave a moment without
+    # links, so wait briefly for a status that lists them.
+    deadline = time.time() + 30
+    while True:
+        l2 = json.loads(root_file(links.settings["runtime_status"]).read_text())
+        guest_interfaces = sorted({r["guest_interface"] for r in l2["links"]
+                                   if r.get("carrier") and r.get("guest_interface")})
+        if guest_interfaces or time.time() > deadline:
+            break
+        time.sleep(2)
     if not guest_interfaces or any(not IFNAME.fullmatch(name) for name in guest_interfaces):
         raise RuntimeError("no fresh enrolled OMR physical interface")
 

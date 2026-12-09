@@ -19,13 +19,15 @@ def main():
     settings = json.loads(args.profile.read_text())
     if set(settings)-{'include', 'exclude', 'management_interfaces', 'dhcp',
                      'table_start', 'table_end', 'rule_priority_start', 'allow_default_route_interfaces',
-                     'networkmanager_autoconnect'}:
+                     'networkmanager_autoconnect', 'data_never_default'}:
         raise ValueError('unknown IP acquisition setting')
     if not settings.get('include') or not all(isinstance(p, str) for p in settings['include']):
         raise ValueError('approved interface patterns are required')
     if not isinstance(settings.get('allow_default_route_interfaces', []), list) or any(
             not isinstance(p, str) or not p or '/' in p for p in settings.get('allow_default_route_interfaces', [])):
         raise ValueError('default-route WAN admission requires explicit interface names')
+    if type(settings.get('data_never_default', False)) is not bool:
+        raise ValueError('data_never_default must be boolean')
     if type(settings.get('networkmanager_autoconnect', False)) is not bool:
         raise ValueError('networkmanager_autoconnect must be boolean')
     if not shutil.which('avahi-autoipd'):

@@ -27,6 +27,7 @@ ROS nodes must not run with root privileges.
 """
 import argparse
 import datetime
+import hashlib
 import io
 import ipaddress
 import json
@@ -272,9 +273,18 @@ def deliver(peer, payload):
                           'mv ~/.cache/rmw_multipath/omr-bundle.tar.part ~/.cache/rmw_multipath/omr-bundle.tar'],
                          input=payload)
         if copy.returncode:
-            return keep_for_manual_copy(f'SSH to {destination} failed')
+            return keep_for_manual_copy(
+                f'SSH to {destination} failed. Check that the robot is on and reachable at '
+                f'{ssh["host"]}, that it runs an SSH server (`./multipath pair add` on the robot '
+                f'installs openssh-server), and that peers[].ssh in node.json5 names its user and '
+                f'management address')
         repository = ssh.get('repository', '~/rmw_multipath_cpp')
-        remote = f'cd {shlex.quote(repository)} && sudo ./multipath omr-router'
+        quoted = shlex.quote(repository)
+        remote = (f'cd {quoted} 2>/dev/null || {{ echo "ERROR: no repository at {repository} on the robot;'
+                  f' clone it there or fix peers[].ssh.repository on the control PC" >&2; exit 64; }}; '
+                  f'sudo -v || {{ echo "ERROR: {ssh["user"]} cannot use sudo on the robot;'
+                  f' add it to the sudo group (sudo usermod -aG sudo {ssh["user"]})" >&2; exit 65; }}; '
+                  f'sudo ./multipath omr-router')
         print(f'== {peer["id"]}: running `sudo ./multipath omr-router` there '
               f'(the robot may ask for its sudo password)', flush=True)
         result = p.as_user(['ssh', '-t', *options, destination, remote])
@@ -340,10 +350,14 @@ def retire_mqvpn_units(wanted):
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-                            prog='multipath omr').parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     prog='multipath omr')
+    parser.add_argument('--local', action='store_true',
+                        help='apply this PC only; do not contact the robots (used when node.json5 is saved)')
+    arguments = parser.parse_args()
     if os.geteuid():
         raise SystemExit('run with sudo: sudo ./multipath omr')
+    p.exclusive()
     p.ensure_build()
     config = user_config()
     try:
@@ -362,16 +376,16 @@ def main():
         if 'mpquic' not in peer['transports']:
             raise SystemExit(f'robot {peer["id"]} must enable mpquic: the OMR Server carries every robot over MQVPN')
     single = len(peers) == 1
-    interfaces = data['omr']['interfaces']
     management = data['omr']['management_interfaces']
-    if interfaces == 'auto' or management == 'auto':
-        raise SystemExit('run `multipath init` first so the data NICs are explicit')
+    if management == 'auto':
+        raise SystemExit('node.json5 needs omr.management_interfaces; rerun `./multipath setup`')
+    # IPVLAN in the server container also carries Wi-Fi data NICs.
+    patterns, interfaces = p.data_interfaces(data['omr'])
     uplink = management[0] if management else None
     if not uplink:
         raise SystemExit('node.json5 omr.management_interfaces is empty: list the NIC with Internet access')
-    for program in ('systemd-nspawn', 'debootstrap', 'ssh'):
-        if not shutil.which(program):
-            raise SystemExit(f'missing {program}: sudo apt install systemd-container debootstrap openssh-client')
+    p.ensure_packages('server')
+    p.ensure_data_nics(interfaces)
 
     print('== 1/4 private inputs (credentials, MQVPN runtime, Shadowsocks server)', flush=True)
     runtime_changed = ensure_runtimes()
@@ -389,9 +403,9 @@ def main():
 
     # 1. Physical NIC link-local addressing (host).
     write('/etc/multipath/addressing.input.json', {
-        'include': interfaces, 'exclude': [], 'management_interfaces': management, 'dhcp': False,
+        'include': patterns, 'exclude': [], 'management_interfaces': management, 'dhcp': False,
         'table_start': 60100, 'table_end': 60115, 'rule_priority_start': 16100,
-        'allow_default_route_interfaces': []})
+        'allow_default_route_interfaces': [], 'data_never_default': True})
     ensure('multipath-addresses', 'install-addresses.py', '/etc/multipath/addressing.input.json',
            '/etc/multipath/addressing.json')
 
@@ -413,7 +427,7 @@ def main():
     #    Shared by every robot: one data NIC can reach several robots.
     write('/etc/multipath/server-l2.input.json', {
         'machine': MACHINE, 'unit': f'systemd-nspawn@{MACHINE}.service',
-        'include': interfaces, 'exclude': management,
+        'include': patterns, 'exclude': management,
         'address_status': '/run/multipath-addresses/status.json',
         'state_directory': '/var/lib/multipath-server-l2',
         'runtime_status': '/run/multipath-server-l2/status.json',
@@ -546,10 +560,33 @@ def main():
         'nodes': {data['node']['id']: {'role': 'server', 'peers': delegated}}})
     p.enroll(str(config))
 
-    print('== 4/4 OMR Router on each robot', flush=True)
     control_peer_id = json.loads((PKI / 'identity.json').read_text())['peer_id']
-    done = {peer['id']: deliver(peer, bundle(peer['id'], data['node']['id'], identities[peer['id']],
-                                             control_peer_id)) for peer in peers}
+    bundles = {peer['id']: bundle(peer['id'], data['node']['id'], identities[peer['id']], control_peer_id)
+               for peer in peers}
+    # What each robot last received, so that a saved node.json5 can tell
+    # which robots (a new one, say) still need `sudo ./multipath omr`.
+    delivered_file = STATE / 'delivered-bundles.json'
+    try:
+        delivered = json.loads(delivered_file.read_text())
+    except (OSError, ValueError):
+        delivered = {}
+    digests = {robot: hashlib.sha256(payload).hexdigest() for robot, payload in bundles.items()}
+    if arguments.local:
+        print('== 4/4 robots (not contacted: node.json5 was saved)', flush=True)
+        done = {robot: delivered.get(robot) == digests[robot] for robot in bundles}
+        notes = [f'{robot}: its enrollment changed (a new robot?); run `sudo ./multipath omr` on this PC'
+                 for robot, ok in done.items() if not ok]
+    else:
+        print('== 4/4 OMR Router on each robot', flush=True)
+        done = {peer['id']: deliver(peer, bundles[peer['id']]) for peer in peers}
+        delivered.update({robot: digests[robot] for robot, ok in done.items() if ok})
+        write(delivered_file, delivered)
+        notes = [f'{robot}: not set up yet; see the messages above, then rerun `sudo ./multipath omr`'
+                 for robot, ok in done.items() if not ok]
+    for note in notes:
+        print('! ' + note, flush=True)
+    p.record_apply(config, 'applied', notes=notes)
+    p.install_config_watch(config, 'server')
     print(json.dumps({'omr_server': MACHINE, 'application_address': str(host.ip),
                       'robots': {peer['id']: {'ready': done[peer['id']], 'peer_id': identities[peer['id']],
                                               'mqvpn_unit': servers[peer['id']]['unit'] + '.service',
@@ -557,7 +594,7 @@ def main():
                                  for peer in peers},
                       'next': './multipath status' if all(done.values())
                       else 'finish the robots listed above, then: ./multipath status'}, indent=2))
-    if not all(done.values()):
+    if not all(done.values()) and not arguments.local:
         raise SystemExit(1)
 
 if __name__ == '__main__':

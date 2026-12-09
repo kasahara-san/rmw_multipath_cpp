@@ -131,11 +131,11 @@ def init(output=None, *, node_id=None, role=None, management=None, system=False,
     source = {"schema_version": 3, "node": {"id": node_id or default_node_id()}, "peers": []}
     if role:
         source["node"]["role"] = role
-    # Root enrollment needs explicit lists.  The management interface (by
-    # default the one holding the default route) never carries ROS data, so
-    # SSH and Internet access are not disturbed by the multipath service.
-    source["omr"] = {"interfaces": data_interfaces or "auto",
-                     "management_interfaces": management}
+    # Every other physical NIC carries data ("auto"), including NICs plugged
+    # in later.  The management interface (by default the one holding the
+    # default route) never carries ROS data, so SSH and Internet access are
+    # not disturbed by the multipath service.
+    source["omr"] = {"interfaces": "auto", "management_interfaces": management}
     validate(source)
     _write(target, source)
     return {"config": str(target), "node_id": source["node"]["id"],

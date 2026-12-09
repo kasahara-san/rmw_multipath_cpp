@@ -59,10 +59,13 @@ def main():
     args = parser.parse_args()
     data = load(args.config)
     node_id = identifier(data["node"]["id"])
-    interfaces = data["omr"]["interfaces"]
     management = data["omr"]["management_interfaces"]
-    if interfaces == "auto" or management == "auto":
-        raise ValueError("initial root enrollment requires explicit physical and management interfaces")
+    if management == "auto":
+        raise ValueError("root enrollment requires explicit management interfaces")
+    # "auto" enrolls the data NICs present now; the OMR services themselves
+    # follow NICs that are plugged in later (see multipath.provision).
+    from multipath.provision import data_interfaces
+    interfaces = data_interfaces(data["omr"], wired_only=data["node"]["role"] == "router")[1]
     args.output.mkdir(parents=True, exist_ok=True)
     enrolled_peers = {}
     generated = []

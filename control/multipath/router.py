@@ -152,7 +152,9 @@ def _acl(data, peer_interfaces):
         # rmw_zenoh-equivalent exchange with each enrolled peer.  The peer
         # subject is still bound to its Zenoh id and protocols below.
         for peer in peer_interfaces:
-            keys = [f"{domain}/**", f"@ros2_lv/{domain}/**"]
+            # `**` never matches a verbatim chunk such as `@adv`, so the
+            # Transient Local history (AdvancedPublisher cache) is listed too.
+            keys = [f"{domain}/**", f"{domain}/**/@adv/**", f"@ros2_lv/{domain}/**"]
             add(peer, "all", keys, MESSAGES, ["ingress", "egress"])
             add("local", f"{peer}-all", keys, MESSAGES, ["ingress", "egress"])
 
@@ -213,7 +215,7 @@ def _qos(data):
         settings = classes[data["communication"]["defaults"]["class"]]
         key = f"{domain}/**"
         rows.append({
-            "id": "class-0", "key_exprs": [key],
+            "id": "class-0", "key_exprs": [key, key + "/@adv/**"],
             "link_protocols": ["tcp", "udp"], "messages": ["put", "delete", "query"],
             "flows": ["ingress", "egress"],
             "overwrite": {

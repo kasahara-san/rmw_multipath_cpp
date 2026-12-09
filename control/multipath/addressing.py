@@ -14,6 +14,17 @@ import subprocess
 import time
 
 
+def cellular(name):
+    """A cellular modem (WWAN, no ARP): it is routed by the OS, never shared at L2."""
+    base = Path('/sys/class/net')/name
+    try:
+        uevent = (base/'uevent').read_text()
+        flags = int((base/'flags').read_text(), 16)
+    except (OSError, ValueError):
+        return False
+    return 'DEVTYPE=wwan' in uevent.split() or bool(flags & 0x80)   # IFF_NOARP
+
+
 class Addresses:
     def __init__(self, settings, state, hook):
         self.settings = settings
@@ -64,12 +75,16 @@ class Addresses:
         links = json.loads(self.read(['ip', '-j', 'address']))
         management = set(self.settings.get('management_interfaces', []))
         allowed_defaults = set(self.settings.get('allow_default_route_interfaces', []))
-        management.update(r['dev'] for r in json.loads(self.read(['ip', '-4', '-j', 'route', 'show', 'default']))
+        defaults = json.loads(self.read(['ip', '-4', '-j', 'route', 'show', 'default']))
+        self.keep_default_route_off_data(defaults, management | allowed_defaults)
+        management.update(r['dev'] for r in defaults
                           if r.get('dev') and r['dev'] not in allowed_defaults)
         result = []
         for row in links:
             name = row['ifname']
             if name in management or not (Path('/sys/class/net')/name/'device').exists():
+                continue
+            if cellular(name):
                 continue
             if not any(fnmatch.fnmatchcase(name, p) for p in self.settings['include']):
                 continue
@@ -77,6 +92,35 @@ class Addresses:
                 continue
             result.append(row)
         return result
+
+    def eligible(self, name):
+        """A delegated data NIC: physical and matched by include, not by exclude."""
+        return ((Path('/sys/class/net')/name/'device').exists() and not cellular(name) and
+                any(fnmatch.fnmatchcase(name, p) for p in self.settings['include']) and
+                not any(fnmatch.fnmatchcase(name, p) for p in self.settings.get('exclude', [])))
+
+    def keep_default_route_off_data(self, defaults, reserved):
+        """A newly plugged data NIC must not take the default route.
+
+        NetworkManager gives an unknown NIC its own DHCP profile, which takes a
+        default route that can win over the management NIC and cut SSH and
+        Internet access.  Such a profile is set to never-default and reapplied;
+        the NIC is then a data path on the next tick."""
+        if not self.settings.get('data_never_default'):
+            return
+        for name in sorted({r['dev'] for r in defaults if r.get('dev')} - reserved):
+            if not self.eligible(name):
+                continue
+            try:
+                values = self.read(['nmcli', '-g', 'GENERAL.NM-MANAGED,GENERAL.CON-UUID',
+                                    'device', 'show', name]).splitlines()
+                if len(values) != 2 or values[0] != 'yes' or not re.fullmatch(r'[0-9a-f-]{36}', values[1]):
+                    continue
+                self.read(['nmcli', 'connection', 'modify', 'uuid', values[1],
+                           'ipv4.never-default', 'yes', 'ipv6.never-default', 'yes'])
+                self.read(['nmcli', 'device', 'reapply', name])
+            except (OSError, subprocess.SubprocessError) as error:
+                self.errors[name] = 'could not keep the default route off this data NIC: ' + str(error)
 
     def slot(self, name):
         if name in self.slots:

@@ -37,6 +37,25 @@ cleanup_generation() {
     fi
     rm -f "$directory/$interface.address" "$directory/$interface.ifindex" "$directory/$interface.omr-table"
 }
+# A NIC re-created under the same name (a USB NIC unplugged and plugged in
+# again) gets a new ifindex.  When it vanished, its STOP event could not be
+# handled (the device was already gone), so rules of the earlier generation
+# may remain and shadow the new table with their "unreachable" default.
+cleanup_stale_generations() {
+    ip -4 rule show | awk -v d="$interface" -v p="$oif_priority:" \
+        '$1!=p && $2=="from" && $3=="all" && $4=="to" && $5=="169.254.0.0/16" && $6=="oif" && $7==d && $8=="lookup" && NF==9 {sub(":","",$1); print $1, $9}' |
+    while read -r stale_pref stale_table; do
+        case "$stale_table" in ''|*[!0-9]*) continue;; esac
+        [ "$stale_table" -ge 60000 ] || continue
+        ip rule del pref "$stale_pref" to 169.254.0.0/16 oif "$interface" table "$stale_table" 2>/dev/null || true
+        ip -4 rule show | awk -v t="$stale_table" \
+            '$2=="from" && $4=="lookup" && $5==t && NF==5 {sub(":","",$1); print $1, $3}' |
+        while read -r source_pref source; do
+            ip rule del pref "$source_pref" from "$source" table "$stale_table" 2>/dev/null || true
+        done
+        ip route flush table "$stale_table" proto 186 2>/dev/null || true
+    done
+}
 if [ "$event" = RECONCILE ]; then
     [ "$(cat "$directory/$interface.address" 2>/dev/null || true)" = "$address" ] || exit 0
     [ "$(cat "$directory/$interface.ifindex" 2>/dev/null || true)" = "$index" ] || exit 0
@@ -48,6 +67,7 @@ case "$event" in
         if [ "$previous" != "$address" ] || [ "$old_index" != "$index" ]; then
             cleanup_generation
         fi
+        cleanup_stale_generations
         if ! ip -o -4 address show dev "$interface" | awk -v a="$address/16" '$4==a {found=1} END {exit !found}'; then
             ip address add "$address/16" scope link dev "$interface"
         fi
