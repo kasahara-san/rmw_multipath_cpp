@@ -71,19 +71,7 @@ flowchart LR
 
 ### 設定と管理の経路
 
-```mermaid
-flowchart TB
-  CFG["config/node.json5<br/>利用者が書く唯一の設定"]
-  CFG -->|"Router起動時に生成"| ZR["Zenoh Router の設定<br/>許可ルール・優先度・クラスのポート"]
-  CFG -->|"Router起動時に生成"| RS["RMW の設定<br/>ドメイン対応・Routerへの接続"]
-  CFG -->|"sudo ./multipath omr"| ROOT["root の設定<br/>/etc/rmw-multipath"]
-  ZR -->|"クラス・ポート・DSCP・方式"| AG["OMRエージェント（root）"]
-  ROOT --> NM["ネットワーク管理サービス（root）<br/>NIC検出 → アドレス付与 → ピア認証 → 経路登録"]
-  AG --> OMR["OMR / MQVPN / Shadowsocks"]
-  NM --> OMR
-```
-
-この経路はROSのメッセージを運びません。回線とトンネルを用意し、切れたら張り直す役割です。ROSのプロセスはroot権限を持たず、OMRエージェントには決まった形式の要求（クラス・ポート・DSCP・方式）しか送れません。
+設定と管理の側はROSのメッセージを運びません。`config/node.json5`（利用者が書く唯一の設定）から、回線とトンネルを用意し、切れたら張り直す役割です。ROSのプロセスはroot権限を持たず、OMRエージェントには決まった形式の要求（クラス・ポート・DSCP・方式）しか送れません。
 
 ルールでWAN転送を許可しない限り、ROSの通信はPC内にとどまります。Actionのルール1件は、SendGoal・CancelGoal・GetResult・Feedback・Statusに展開されます。Actionの内部名を利用者が列挙する必要はありません。
 

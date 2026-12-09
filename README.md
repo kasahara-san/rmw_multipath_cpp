@@ -71,19 +71,7 @@ The work is split into two stages.
 
 ### Configuration and management
 
-```mermaid
-flowchart TB
-  CFG["config/node.json5<br/>the only file a user writes"]
-  CFG -->|"generated when the Router starts"| ZR["Zenoh Router settings<br/>allow rules, priorities, class ports"]
-  CFG -->|"generated when the Router starts"| RS["RMW settings<br/>domain mapping, Router connection"]
-  CFG -->|"sudo ./multipath omr"| ROOT["root settings<br/>/etc/rmw-multipath"]
-  ZR -->|"class, port, DSCP, transport"| AG["OMR agent (root)"]
-  ROOT --> NM["network services (root)<br/>NIC detection, addressing, peer authentication, path registration"]
-  AG --> OMR["OMR / MQVPN / Shadowsocks"]
-  NM --> OMR
-```
-
-This path carries no ROS messages. It prepares the links and tunnels and rebuilds them when they fail. ROS processes run without root; they can send the OMR agent only fixed-format requests (class, port, DSCP, transport).
+The configuration and management side carries no ROS messages. Configured from `config/node.json5` (the only file a user writes), it prepares the links and tunnels and rebuilds them when they fail. ROS processes run without root; they can send the OMR agent only fixed-format requests (class, port, DSCP, transport).
 
 Local ROS traffic remains local unless a rule permits WAN transfer. An Action rule expands to SendGoal, CancelGoal, GetResult, Feedback, and Status traffic. Users do not have to list hidden Action endpoints.
 
