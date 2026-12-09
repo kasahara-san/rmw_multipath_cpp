@@ -3,6 +3,11 @@
 
 The root profile references already provisioned private credentials. It does
 not expose a control socket on the physical network or restart the container.
+
+With --instance NAME, one server per robot is installed side by side:
+/etc/multipath/shared-server-NAME.json and
+multipath-mqvpn-auto-server-NAME.service.  Without it, the single-robot names
+are used unchanged.
 """
 import argparse
 import ipaddress
@@ -20,7 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument('--profile', required=True, type=Path)
+    p.add_argument('--instance', help='robot node id; installs one server per robot')
     args = p.parse_args()
+    if args.instance is not None and not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', args.instance):
+        raise ValueError('invalid server instance name')
+    suffix = '' if args.instance is None else '-'+args.instance
     if os.geteuid():
         raise PermissionError('shared server enrollment requires root')
     sys.path.insert(0, str(ROOT/'control'))
@@ -49,8 +58,8 @@ def main():
         raise ValueError('invalid approved overlay bridge')
     state = Path('/var/lib/multipath-shared-server'); state.mkdir(mode=0o700, exist_ok=True)
     backup = state/'install-backups'/str(time.time_ns()); backup.mkdir(parents=True, mode=0o700)
-    profile = Path('/etc/multipath/shared-server.json')
-    unit = Path('/etc/systemd/system/multipath-mqvpn-auto-server.service')
+    profile = Path('/etc/multipath/shared-server'+suffix+'.json')
+    unit = Path('/etc/systemd/system/multipath-mqvpn-auto-server'+suffix+'.service')
     for path in (profile, unit):
         if path.exists():
             shutil.copyfile(path, backup/path.name); (backup/path.name).chmod(0o600)
@@ -68,29 +77,32 @@ m=importlib.util.module_from_spec(spec);sys.modules['multipath']=m;spec.loader.e
 from multipath.server_l2 import ServerLinks
 from multipath.omr_links import root_file
 from multipath.protocol_control import effective_mqvpn
-s=json.loads(root_file('/etc/multipath/shared-server.json',True).read_text())
+profile=sys.argv[1] if len(sys.argv)>1 else '/etc/multipath/shared-server.json'
+if not profile.startswith('/etc/multipath/shared-server') or '..' in profile:
+ raise SystemExit('unexpected shared server profile')
+s=json.loads(root_file(profile,True).read_text())
 p,inode=ServerLinks(s['l2_profile']).leader()
 root_file(s['binary']);root_file(s['configuration'],True)
 r=s['return_route']
 subprocess.run(['ip','route','replace',r['destination'],'via',r['gateway'],'dev',r['interface'],'proto','187'],check=True)
 configuration=s['configuration']
 if s.get('protocol_overrides'):
- configuration=effective_mqvpn(configuration,s['protocol_overrides'],'/run/multipath-shared-server/effective.conf')
+ configuration=effective_mqvpn(configuration,s['protocol_overrides'],os.environ.get('RUNTIME_DIRECTORY','/run/multipath-shared-server')+'/effective.conf')
 os.execv('/usr/bin/nsenter',['nsenter','-t',str(p),'-n','--',s['binary'],'--config',configuration])
 '''); launcher.chmod(0o755)
     unit.write_text('''[Unit]
-Description=OMR shared MQVPN server with physical L2 endpoints
+Description=OMR shared MQVPN server with physical L2 endpoints'''+(' for '+args.instance if args.instance else '')+'''
 After=multipath-server-l2.service '''+worker.settings['unit']+'''
 Wants=multipath-server-l2.service
 BindsTo='''+worker.settings['unit']+'''
 StartLimitIntervalSec=0
 [Service]
 Type=simple
-ExecStart=/usr/local/libexec/multipath-mqvpn-namespace
+ExecStart=/usr/local/libexec/multipath-mqvpn-namespace '''+str(profile)+'''
 Restart=on-failure
 RestartSec=2
 UMask=0077
-RuntimeDirectory=multipath-shared-server
+RuntimeDirectory=multipath-shared-server'''+suffix+'''
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
 ProtectSystem=strict

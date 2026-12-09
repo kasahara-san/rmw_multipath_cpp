@@ -19,3 +19,4 @@ colcon --log-base "${RMW_MULTIPATH_LOG_BASE:-log}" build --base-paths ros2_ws/sr
   --build-base "${RMW_MULTIPATH_BUILD_BASE:-build}" --install-base "${RMW_MULTIPATH_INSTALL_BASE:-install}" \
   --executor sequential --cmake-force-configure --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DRMW_MULTIPATH_UPSTREAM="$upstream" "$@"
+touch "${RMW_MULTIPATH_INSTALL_BASE:-install}/.built"  # multipath setup/omr compare sources with it

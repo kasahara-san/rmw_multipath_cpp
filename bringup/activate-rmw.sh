@@ -25,6 +25,9 @@ fi
 # or Cyclone DDS settings would bypass it.  ROS_DOMAIN_ID is kept, as in every
 # other RMW.
 unset ZENOH_SESSION_CONFIG_URI ZENOH_ROUTER_CONFIG_URI
+# A plain rmw_zenoh_cpp setup (e.g. connect/endpoints=tcp/127.0.0.1:7447)
+# would point the session at a Router that this RMW does not run.
+unset ZENOH_CONFIG_OVERRIDE ZENOH_ROUTER_CHECK_ATTEMPTS
 unset RMW_MULTIPATH_POLICY_FILE RUST_LOG CYCLONEDDS_URI
 source /opt/ros/humble/setup.bash
 source "$_rmw_multipath_project/install/setup.bash"

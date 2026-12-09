@@ -30,6 +30,10 @@ class ConfigError(ValueError):
 
 PRIORITY_DSCP = {1: 46, 2: 34, 3: 26, 4: 18, 5: 0, 6: 8, 7: 1}
 TRANSPORTS = {"mptcp", "mpquic"}
+# Addresses inside OMR that `multipath omr` gives the control PC (OMR Server
+# bridge) and every robot (OMR Router bridge) unless node.json5 sets them.
+SERVER_APPLICATION_ADDRESS = "10.249.0.1"
+ROUTER_APPLICATION_ADDRESS = "10.200.0.1"
 RELIABILITIES = {"reliable", "best_effort", "inherit"}
 KINDS = {"topic", "service", "action"}
 POLICIES = {"allow", "deny"}
@@ -166,6 +170,24 @@ def load(path):
     return result
 
 
+SSH_USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\Z")
+
+
+def _peer_ssh(value, peer_id):
+    """peers[].ssh: how the control PC reaches a robot to set up its OMR Router.
+
+    Written by `multipath pair add` from the robot's pairing code; it holds
+    only a user, a host and the robot's repository path, never a command."""
+    _object(value, f"peer {peer_id} ssh", {"user", "host", "repository"}, {"user", "host"})
+    if not isinstance(value["user"], str) or not SSH_USER.fullmatch(value["user"]):
+        raise ConfigError(f"invalid ssh user for peer {peer_id}")
+    if not isinstance(value["host"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:%-]{0,252}", value["host"]):
+        raise ConfigError(f"invalid ssh host for peer {peer_id}")
+    if "repository" in value and (not isinstance(value["repository"], str) or
+            not re.fullmatch(r"/[A-Za-z0-9_./+-]{0,4095}", value["repository"])):
+        raise ConfigError(f"invalid repository path for peer {peer_id}")
+
+
 def validate(source):
     data = copy.deepcopy(source)
     if not isinstance(data, dict):
@@ -211,7 +233,7 @@ def validate(source):
         _object(peer, f"peers[{index}]", {
             "id", "zenoh_id", "certificate_common_name", "addresses", "namespaces",
             "transports", "interfaces", "overlay_slot", "mpquic_udp_port",
-            "application_address",
+            "application_address", "ssh",
         }, {"id"})
         peer_id = _identifier(peer["id"], "peer id")
         if peer_id == node["id"] or peer_id in peer_ids:
@@ -250,6 +272,8 @@ def validate(source):
         if "overlay_slot" in peer and (type(peer["overlay_slot"]) is not int or
                 not 0 <= peer["overlay_slot"] < 8192):
             raise ConfigError(f"invalid overlay_slot for peer {peer_id}")
+        if "ssh" in peer:
+            _peer_ssh(peer["ssh"], peer_id)
         if "mpquic_udp_port" in peer and (type(peer["mpquic_udp_port"]) is not int or
                 not 1024 <= peer["mpquic_udp_port"] <= 65535):
             raise ConfigError(f"invalid mpquic_udp_port for peer {peer_id}")
@@ -376,6 +400,7 @@ def validate(source):
         _object(settings, f"class {name}", {
             "priority", "reliability", "transport", "express", "maximum_frequency_hz",
             "bandwidth_limit_mbps", "queue_size", "timeout_ms", "allow_reliable_compatibility",
+            "congestion_control",
         }, {"priority", "reliability", "transport"})
         if type(settings["priority"]) is not int or settings["priority"] not in PRIORITY_DSCP:
             raise ConfigError(f"invalid priority for class {name}")
@@ -389,6 +414,15 @@ def validate(source):
         for key in ("maximum_frequency_hz", "bandwidth_limit_mbps"):
             if key in settings:
                 _positive_number(settings[key], f"{name}.{key}")
+        # What the sending Router does when this class's queue is full.  block
+        # keeps every message but, if the path stays full for wait_before_close,
+        # Zenoh closes the whole peer transport (all classes).  drop discards
+        # the newest message instead.  Independent of reliability (retransmission
+        # on the channel); the default keeps the earlier coupling.
+        settings.setdefault("congestion_control",
+                            "block" if settings["reliability"] == "reliable" else "drop")
+        if settings["congestion_control"] not in {"block", "drop"}:
+            raise ConfigError(f'class {name}: congestion_control must be "block" or "drop"')
         settings.setdefault("queue_size", 2)
         if type(settings["queue_size"]) is not int or not 1 <= settings["queue_size"] <= 16:
             raise ConfigError(f"invalid queue_size for class {name}")

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Root step of `multipath setup`: render and install the network-service
-# enrollment for every peer in the node configuration.
+# Last root step of `multipath omr` / `multipath omr-router`: render and
+# install the network-service enrollment for every peer in the node file.
 #
 #   sudo ./multipath enroll [CONFIG.json5]
 #
 # It automates render-root-v3.py, install-backend-instance.sh and
-# install-omr-agent.sh.  OpenMPTCProuter itself must already be provisioned;
-# its delegation is read from /etc/rmw-multipath/omr-delegation.json.
+# install-omr-agent.sh, from the delegation that `multipath omr` (control PC)
+# or `multipath omr-router` (robot) wrote to /etc/rmw-multipath/omr-delegation.json.
 set -euo pipefail
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 [[ $(id -u) -eq 0 ]] || { echo 'run with sudo: sudo ./multipath enroll' >&2; exit 2; }
@@ -32,10 +32,10 @@ delegation=${RMW_MULTIPATH_OMR_DELEGATION:-/etc/rmw-multipath/omr-delegation.jso
 [[ -r $delegation ]] || {
   cat >&2 <<EOF
 $delegation is missing.
-OpenMPTCProuter has not been provisioned on this PC yet.  On the control PC
-(role "server") run first:
-  sudo ./multipath omr-server --peer-id ROBOT_CERTIFICATE_PEER_ID
-It writes this delegation file (see docs/OMR_VERIFICATION_20261208.md).
+OpenMPTCProuter has not been set up on this PC yet.  On the control PC
+(role "server") run:
+  sudo ./multipath omr
+It sets up the control PC and every paired robot, and enrolls both.
 EOF
   exit 2
 }

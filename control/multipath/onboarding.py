@@ -3,21 +3,25 @@
 ``multipath init`` writes a node file from the host's own state, and
 ``multipath pair`` exchanges the few values two PCs must agree on through a
 short copy-and-paste code.  The code holds no secret: it names the PC, its
-Router role, Zenoh id, wire domain and candidate addresses.  Authentication
+Router role, Zenoh id, wire domain and candidate addresses, and how the
+control PC reaches it over SSH (user, management address, repository) so
+that `multipath omr` can set up the robot's OMR Router without parameters.  Authentication
 of network paths remains the job of the enrolled network service.
 """
 from __future__ import annotations
 
 import base64
+import getpass
 import ipaddress
 import json
+import os
 from pathlib import Path
 import subprocess
 
 import json5
 
 from .config import (ConfigError, SYSTEM_CONFIG_PATH, default_node_id, derived_zenoh_id,
-                     find_config, load, default_config_path, validate)
+                     find_config, load, default_config_path, repository_root, validate)
 
 CODE_PREFIX = "rmwmp1-"
 HEADER = """// rmw_multipath node configuration.
@@ -157,10 +161,26 @@ def pairing_code(config=None):
         "domain": data["node"]["logical_domain"],
         "addresses": interface_addresses(interfaces),
     }
-    if data["peers"] and data["node"]["role"] == "router":
-        raise ConfigError("this PC already connects to a server; pair new PCs with the server")
+    ssh = ssh_endpoint(data["omr"]["management_interfaces"], interfaces)
+    if ssh:
+        value["ssh"] = ssh
     raw = json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
     return CODE_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def ssh_endpoint(management, interfaces):
+    """Where the control PC can reach this PC over SSH: the management NIC
+    first (it carries SSH by design), else a data NIC address."""
+    hosts = interface_addresses(management) or interface_addresses(interfaces)
+    hosts = [h for h in hosts if isinstance(ipaddress.ip_address(h), ipaddress.IPv4Address)] or hosts
+    if not hosts:
+        return None
+    user = os.environ.get("SUDO_USER") or getpass.getuser()
+    value = {"user": user, "host": hosts[0]}
+    root = repository_root()
+    if root:
+        value["repository"] = str(root)
+    return value
 
 
 def decode_code(code):
@@ -172,7 +192,8 @@ def decode_code(code):
         value = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
     except (ValueError, TypeError) as error:
         raise ConfigError("damaged pairing code; copy the whole line") from error
-    if not isinstance(value, dict) or set(value) != {"id", "role", "fixed", "zenoh_id", "domain", "addresses"}:
+    required = {"id", "role", "fixed", "zenoh_id", "domain", "addresses"}
+    if not isinstance(value, dict) or not required <= set(value) or set(value) - required - {"ssh"}:
         raise ConfigError("unsupported pairing code")
     if value["role"] not in {"server", "router"}:
         raise ConfigError("invalid role in pairing code")
@@ -207,10 +228,13 @@ def add_peer(code, config=None):
     node["role"] = wanted
     if wanted == "router" and others:
         raise ConfigError("a router PC connects to exactly one server")
-    if remote["domain"] != current["node"]["logical_domain"]:
+    # The wire domain is the control PC's: a robot adopts it when it adds the
+    # control PC's code, so the two `pair add` may run in either order.
+    if remote["domain"] != current["node"]["logical_domain"] and wanted == "router":
         if "logical_domain" in node:
             raise ConfigError(f"logical_domain differs ({node['logical_domain']} here, "
-                              f"{remote['domain']} on {remote['id']})")
+                              f"{remote['domain']} on {remote['id']}); remove node.logical_domain "
+                              f"here to use the control PC's")
         node["logical_domain"] = remote["domain"]
     peer = next((item for item in peers if item.get("id") == remote["id"]), None)
     if peer is None:
@@ -222,6 +246,11 @@ def add_peer(code, config=None):
         peer.pop("zenoh_id", None)
     if remote["addresses"]:
         peer["addresses"] = remote["addresses"]
+    # Only the control PC reaches its robots; a robot never logs in to it.
+    if wanted == "server" and remote.get("ssh"):
+        peer["ssh"] = remote["ssh"]
+    elif wanted == "router":
+        peer.pop("ssh", None)
     validate(source)
     _write(path, source)
     return {"config": str(path), "role": wanted, "peer": remote["id"],

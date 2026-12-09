@@ -28,5 +28,5 @@ Single PC (no configuration needed):
   ros2 run rmw_multipath_cpp rmw_zenohd
 
 Two PCs: ./multipath setup, then ./multipath pair code / pair add on both PCs,
-then sudo ./multipath enroll.
+then sudo ./multipath omr on the control PC.
 EOF

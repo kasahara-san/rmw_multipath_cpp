@@ -14,4 +14,8 @@ chmod 0755 /usr/local/libexec/rmw-multipath-omr
 install -o root -g root -m 0600 "$1" /etc/rmw-multipath/omr-agent.json
 install -o root -g root -m 0644 "$project/bringup/rmw-multipath-omr.service" /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now rmw-multipath-omr.service
+systemctl enable rmw-multipath-omr.service
+# The service reads the enrollment only at start.  `enable --now` would keep an
+# already running agent on the previous file, which then rejects every newly
+# enrolled interface ("requested interface is not root-enrolled").
+systemctl restart rmw-multipath-omr.service

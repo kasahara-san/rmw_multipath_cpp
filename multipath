@@ -11,17 +11,22 @@ usage() {
 usage: ./multipath COMMAND [ARGS]
 
 Getting started (each PC):
-  setup [INIT OPTIONS]            build, create the node file, start the Router service
+  setup [--overlay WS]... [--no-shell] [INIT OPTIONS]
+                                  build, create the node file, start the Router
+                                  service and make new terminals use this RMW
+                                  (~/.bashrc; --overlay adds e.g. the workspace
+                                  of ros_tcp_endpoint)
   pair code                       print this PC's pairing code
   pair add CODE                   add the other PC from its pairing code
-  sudo ./multipath omr-server --peer-id ID   control PC only: provision the
-                                  OpenMPTCProuter Server (root, once)
-  sudo ./multipath enroll         enroll the multipath network service (root, once)
+  sudo ./multipath omr            control PC only, after pairing: set up
+                                  OpenMPTCProuter here and on every paired robot
+                                  (over SSH) and enroll the network service.
+                                  Rerun it after changing node.json5
+  ./multipath status              Router and path status
   ./multipath verify              control PC: two-PC check through OpenMPTCProuter
 
-Then use ROS as with any RMW:
-  export RMW_IMPLEMENTATION=rmw_multipath_cpp
-  ros2 run demo_nodes_cpp talker
+Then open a new terminal and use ROS as usual:
+  ros2 topic echo /chatter
 
 Other commands:
   install                         build the RMW in the local workspace
@@ -31,7 +36,13 @@ Other commands:
   status [CONFIG]                 show Router and network backend status
   validate [CONFIG]               validate a node configuration
   render [CONFIG] [OUTPUT]        render generated runtime files
+  shell [--overlay WS]... [--remove]
+                                  (re)write or remove the ~/.bashrc block
   env [CONFIG]                    print the shell command used by ROS terminals
+  sudo ./multipath omr-router     robot PC: the robot part of `omr` (run by
+                                  `omr` over SSH; by hand only after copying
+                                  the bundle it prints)
+  sudo ./multipath enroll         re-enroll the network service only
   examples                        list configuration examples
   docs                            print the documentation index
   help                            show this help
@@ -60,7 +71,20 @@ case "$command" in
     ;;
   setup)
     [[ $(id -u) -ne 0 ]] || { echo 'run setup as the ROS user (it asks for sudo only when needed)' >&2; exit 2; }
-    if [[ ! -x $project/install/rmw_multipath_cpp/lib/rmw_multipath_cpp/rmw_zenohd ]]; then
+    shell_args=(); shell=true; init_args=()
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --overlay) [[ $# -ge 2 ]] || { echo 'setup: --overlay needs a workspace path' >&2; exit 2; }
+                   shell_args+=(--overlay "$2"); shift 2 ;;
+        --no-shell) shell=false; shift ;;
+        *) init_args+=("$1"); shift ;;
+      esac
+    done
+    set -- "${init_args[@]}"
+    # Build on the first run, and again after `git pull` changed the sources.
+    if ! /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
+from multipath.provision import build_stale
+sys.exit(1 if build_stale() else 0)' "$project/control"; then
       bash "$project/bringup/install.sh"
     fi
     if ! launcher validate >/dev/null 2>&1; then
@@ -68,14 +92,17 @@ case "$command" in
     fi
     bash "$project/bringup/install-router-user-service.sh"
     systemctl --user restart rmw-multipath-router.service
+    if $shell; then
+      bash "$project/bringup/install-shell-env.sh" "${shell_args[@]}"
+    fi
     cat <<EOF
 
 The Router runs as a user service and starts at every login.
-To connect another PC, run on both PCs:
+To connect PCs (one control PC, one or more robots):
   ./multipath pair code          # show this PC's code
-  ./multipath pair add CODE      # paste the other PC's code
-Then enroll the network service once on each PC:
-  sudo ./multipath enroll
+  ./multipath pair add CODE      # paste the other PC's code (control PC: each robot's)
+Then, on the control PC only:
+  sudo ./multipath omr           # sets up OpenMPTCProuter here and on every robot
 
 This PC's pairing code:
 EOF
@@ -94,12 +121,19 @@ EOF
       echo 'Router restarted with the new peer.'
     fi
     ;;
+  shell)
+    exec bash "$project/bringup/install-shell-env.sh" "$@"
+    ;;
   enroll)
     exec bash "$project/bringup/enroll.sh" "$@"
     ;;
-  omr-server)
-    [[ $(id -u) -eq 0 ]] || { echo 'run with sudo: sudo ./multipath omr-server --peer-id ID' >&2; exit 2; }
+  omr|omr-server)
+    [[ $(id -u) -eq 0 ]] || { echo 'run with sudo: sudo ./multipath omr' >&2; exit 2; }
     exec python3 "$project/bringup/provision-omr-server.py" "$@"
+    ;;
+  omr-router)
+    [[ $(id -u) -eq 0 ]] || { echo 'run with sudo: sudo ./multipath omr-router' >&2; exit 2; }
+    exec python3 "$project/bringup/provision-omr-router.py" "$@"
     ;;
   verify)
     exec python3 "$project/tests/omr_two_pc_verify.py" "$@"

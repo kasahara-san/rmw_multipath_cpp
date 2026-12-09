@@ -8,6 +8,7 @@ import copy
 import ipaddress
 import json
 from pathlib import Path
+import re
 import subprocess
 import time
 import uuid
@@ -23,8 +24,14 @@ class OMRShared:
                                 'local_address', 'ports', 'uplink_interface',
                                 'gateway', 'route_table', 'rule_priority'}
         if not required <= set(self.config) or set(self.config)-required-{
-                'mptcp', 'protocol_control', 'port_management', 'role'}:
+                'mptcp', 'protocol_control', 'port_management', 'role', 'transport_peer_id'}:
             raise ValueError('invalid shared OMR delegation')
+        # On a control PC serving several robots, the peer-network status
+        # lists every robot; each backend reads only its own robot's rows.
+        self.transport_peer = self.config.get('transport_peer_id')
+        if self.transport_peer is not None and (not isinstance(self.transport_peer, str) or
+                not re.fullmatch(r'[0-9a-f-]{36}', self.transport_peer)):
+            raise ValueError('transport_peer_id must be a certificate PeerID')
         if type(self.config.get('mptcp', False)) is not bool:
             raise ValueError('MPTCP enrollment must be boolean')
         if type(self.config.get('port_management', False)) is not bool:
@@ -44,7 +51,6 @@ class OMRShared:
         # control-side OMR Server owns listeners in its enrolled server
         # namespace and must never call Router-only SSH helpers.
         self.l2 = Links(self.config['l2_profile']) if self.role == 'router' else None
-        import re
         if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', self.config['uplink_interface']):
             raise ValueError('invalid enrolled OMR uplink')
         ipaddress.IPv4Address(self.config['gateway'])
@@ -320,10 +326,14 @@ class OMRShared:
             data = json.loads(root_file(self.config['peer_status']).read_text())
             if not 0 <= now-data['acquired_at'] <= min(data['ttl_seconds'], 10):
                 raise RuntimeError('authenticated physical path inventory is STALE')
-            candidates = [r for r in data['selected_paths'] if r['expires_at'] > now]
-            management = [r for r in data.get('peer_management_paths', []) if r['expires_at'] > now]
+            peer = getattr(self, 'transport_peer', None)
+            candidates = [r for r in data['selected_paths'] if r['expires_at'] > now
+                          and (peer is None or r.get('peer_id') == peer)]
+            management = [r for r in data.get('peer_management_paths', []) if r['expires_at'] > now
+                          and (peer is None or r.get('peer_id') == peer)]
             if getattr(self, 'role', 'router') == 'server':
-                observation = data.get('shared_mqvpn', {})
+                observation = (data.get('shared_mqvpn', {}) if peer is None else
+                               data.get('shared_mqvpn_by_peer', {}).get(peer, {}))
                 if (observation.get('status') == 'FRESH' and
                         observation.get('expires_at', 0) > now):
                     native = observation.get('value', {}).get('get_status', {})

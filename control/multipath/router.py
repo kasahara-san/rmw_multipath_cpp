@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import shlex
 
-from .config import (PRIORITY_DSCP, allows_unlisted, derived_zenoh_id, expand_rules, fingerprint,
+from .config import (PRIORITY_DSCP, SERVER_APPLICATION_ADDRESS, allows_unlisted, derived_zenoh_id, expand_rules, fingerprint,
                      peer_classes, peer_runtime)
 
 
@@ -108,13 +108,17 @@ def _wan_endpoints(data):
             if transport == "mpquic" and settings["reliability"] in {"best_effort", "inherit"}:
                 lanes.append(("udp", False))
             for protocol, reliable in lanes:
-                endpoint_address = (data["omr"].get("application_address", runtime["local_address"])
+                endpoint_address = (data["omr"].get("application_address", SERVER_APPLICATION_ADDRESS)
                     if node["role"] == "server" else
-                    peer.get("application_address", runtime["peer_address"]))
+                    peer.get("application_address", SERVER_APPLICATION_ADDRESS))
                 endpoint = _endpoint(protocol, endpoint_address,
                     settings["port"], settings["priority"], reliable, settings["dscp"],
                     control=class_name == control_class and reliable)
-                (listen if node["role"] == "server" else connect).append(endpoint)
+                target = listen if node["role"] == "server" else connect
+                # A control PC serving several robots listens once per class:
+                # every robot connects to the same application address/port.
+                if endpoint not in target:
+                    target.append(endpoint)
                 used.append({"peer": peer["id"], "class": class_name, "transport": transport,
                              "protocol": protocol, "endpoint": endpoint})
     return listen, connect, peer_interfaces, used
@@ -215,7 +219,7 @@ def _qos(data):
             "overwrite": {
                 "priority": PRIORITY_NAMES[settings["priority"]],
                 "express": settings["express"],
-                "congestion_control": "block" if settings["reliability"] == "reliable" else "drop",
+                "congestion_control": settings["congestion_control"],
                 "multipath_class": settings["port"],
             },
         })
@@ -245,7 +249,7 @@ def _qos(data):
             "overwrite": {
                 "priority": PRIORITY_NAMES[settings["priority"]],
                 "express": settings["express"],
-                "congestion_control": "block" if settings["reliability"] == "reliable" else "drop",
+                "congestion_control": settings["congestion_control"],
                 "multipath_class": settings["port"],
             },
         })
@@ -312,13 +316,24 @@ def generate(data, directory):
         "qos": {"network": qos}, "downsampling": downsampling,
         "queries_default_timeout": data["zenoh"]["queries_default_timeout_ms"],
         "transport": {
-            "unicast": {"max_links": max(16, len(listen) + len(connect) + 1), "qos": {"enabled": True}},
+            "unicast": {"max_links": max(16, len(links) + len(connect) + 1), "qos": {"enabled": True}},
             "shared_memory": {"enabled": data["zenoh"]["shared_memory"]},
             # Immediate batching limits latency inside each independent class
             # sequence space. Queue limits, fragmentation and congestion
             # control remain active.
-            "link": {"tx": {"batch_size": 1024, "queue": {
-                "size": queue_sizes, "batching": {"enabled": False}}}},
+            # keep_alive is the number of KeepAlives per lease (60 s).  The
+            # upstream value 2 sends one every 30 s, so losing a single one
+            # on a UDP class lane expires the lease, after which the whole
+            # WAN transport is rebuilt and the declarations go out of step.
+            # One every 10 s tolerates five consecutive losses.
+            # Drop congestion control: a message that cannot be queued within
+            # wait_before_drop is discarded whole.  A fragmented message that
+            # has started (an image is ~170 batches of 1 KB) gets up to 1 s to
+            # finish; the upstream 50 ms cut most large messages partway on a
+            # few-Mbit/s path, wasting the fragments already sent.
+            "link": {"tx": {"batch_size": 1024, "keep_alive": 6, "queue": {
+                "size": queue_sizes, "batching": {"enabled": False},
+                "congestion_control": {"drop": {"max_wait_before_drop_fragments": 1000000}}}}},
         },
     }
     session_patch = {
@@ -354,7 +369,10 @@ def generate(data, directory):
         "management_interfaces": data["omr"]["management_interfaces"],
         "discovery": data["omr"]["discovery"], "peers": peer_rows,
         "transports": data["omr"]["transports"],
-        "classes": [{"id": name, **settings} for name, settings in sorted(data["communication"]["classes"].items())],
+        # congestion_control acts in the Zenoh Router only; the root OMR agent
+        # validates a fixed set of class fields.
+        "classes": [{"id": name, **{k: v for k, v in settings.items() if k != "congestion_control"}}
+                    for name, settings in sorted(data["communication"]["classes"].items())],
     }
     files = {}
     for name, value in (("router.json5", router_config), ("session.json5", session_config),

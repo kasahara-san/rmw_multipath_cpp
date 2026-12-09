@@ -1,0 +1,18 @@
+--- a/io/zenoh-links/zenoh-link-unixsock_stream/src/unicast.rs
++++ b/io/zenoh-links/zenoh-link-unixsock_stream/src/unicast.rs
+@@ -278,11 +278,10 @@
+ 
+         let local_path = match src_addr.as_pathname() {
+             Some(path) => PathBuf::from(path),
+-            None => {
+-                let e = format!("Can not create a new UnixSocketStream link bound to {path:?}");
+-                tracing::warn!("{}", e);
+-                PathBuf::from(format!("{}", Uuid::new_v4()))
+-            }
++            // A connecting Unix socket is never bound to a path, so this is
++            // the normal client case: name the local end with a UUID without
++            // warning on every ROS process start.
++            None => PathBuf::from(format!("{}", Uuid::new_v4())),
+         };
+ 
+         let local_path_str = local_path.to_str().ok_or_else(|| {

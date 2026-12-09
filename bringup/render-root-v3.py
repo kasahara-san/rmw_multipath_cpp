@@ -38,7 +38,7 @@ def delegation(path, node_id, peer_id):
 def validate_shared(value, required_ports, transports, role):
     required = {"l2_profile", "peer_status", "destination", "local_address", "ports",
                 "uplink_interface", "gateway", "route_table", "rule_priority"}
-    optional = {"mptcp", "protocol_control", "port_management"}
+    optional = {"mptcp", "protocol_control", "port_management", "transport_peer_id"}
     if not isinstance(value, dict) or not required <= set(value) or set(value) - required - optional:
         raise ValueError("invalid OMR shared delegation")
     if not set(required_ports) <= set(value["ports"]):

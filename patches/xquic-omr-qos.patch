@@ -1,5 +1,5 @@
 diff --git a/include/xquic/xquic.h b/include/xquic/xquic.h
-index abeb3dc..6b01c4e 100644
+index abeb3dc..492da8b 100644
 --- a/include/xquic/xquic.h
 +++ b/include/xquic/xquic.h
 @@ -788,6 +788,11 @@ typedef struct xqc_transport_callbacks_s {
@@ -14,7 +14,20 @@ index abeb3dc..6b01c4e 100644
  } xqc_transport_callbacks_t;
  
  
-@@ -1173,6 +1178,11 @@ XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_interop_sche
+@@ -1090,6 +1095,12 @@ typedef struct xqc_congestion_control_callback_s {
+     uint32_t (*xqc_cong_ctl_get_bandwidth_estimate)(void *cong_ctl);
+ 
+     xqc_bbr_info_interface_t *xqc_cong_ctl_info_cb;
++
++    /** Optional: every packet whose loss caused the last window reduction
++     * has since been acknowledged (the losses were spurious, e.g. caused by
++     * reordering), so restore the state from before that reduction. Called
++     * only with spurious_loss_detect_on. */
++    void (*xqc_cong_ctl_undo_reduction)(void *cong_ctl);
+ } xqc_cong_ctrl_callback_t;
+ 
+ #ifdef XQC_ENABLE_RENO
+@@ -1173,6 +1184,11 @@ XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_interop_sche
  XQC_EXPORT_PUBLIC_API
  void xqc_conn_set_dgram_flow_hash(xqc_connection_t *conn, uint32_t flow_hash);
  
@@ -40,6 +53,97 @@ index 2234466..da1120b 100644
  } xqc_h3_priority_t;
  
  /* ALPN definition */
+diff --git a/openspec/changes/omr-qos-paths/design.md b/openspec/changes/omr-qos-paths/design.md
+new file mode 100644
+index 0000000..2a5863a
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/design.md
+@@ -0,0 +1,50 @@
++# Design
++The parent project explicitly pins mqvpn 74e2cd09b1cc811902e795a597390ceef503ad7e and XQUIC 1e117b540cd78914ea8216ebc7653bf04fc3f01f; retain these bases instead of migrating to current main. Private scoped branches feature/omr-qos-paths and dev/omr-qos-paths preserve originals. No publication is requested.
++MQVPN's platform applies a private endpoint manifest to its borrowed POSIX transport. Core remains sans-I/O. Path challenge, IDs, teardown and CC remain native. Existing HTTP priority (RFC9218) maps configured inner DSCP to STREAM urgency. Packet-local metadata carries the selected DSCP to the output callback, with GSO/mmsg explicitly rejected while classification is enabled; each send contains one QoS-marked packet. Default-off metadata must preserve ECN and recovery behavior. Pinned-pair structs may grow; no speculative exported functions.
++Tests: paired mapping/batch/error unit cases, Debug clang Werror ASan/UBSan, full XQUIC CUnit via scripts/validate.sh, MQVPN Debug ctest, native netns lifecycle suite, two destination IPs on one connection plus path validation and actual byte counts, bidirectional class capture/tc and priority ON/OFF under bulk load. Endpoint cases are integration tests in parent tests; no new shared case_test.sh numeric selectors are allocated. Existing selector coverage gaps must be reported.
++
++Full XQUIC UBSan (rather than only sanitized MQVPN) exposed pre-existing
++large-pool allocation returning a zero-array member at offset 12 on LP64,
++misaligning connections. Preserve the allocation-list layout but align the
++returned payload to XQC_ALIGNMENT with bounded padding and overflow rejection.
++Also avoid memcpy(NULL, ..., 0) in the first ALPN registration. These local
++memory fixes do not change wire behavior; add regression coverage and rerun
++the complete sanitizer build before deployment.
++
++Classified streams must stay congestion controlled. The first version marked
++every classified stream XQC_STREAM_PRI_HIGH, which put its packets in the
++high-priority send queue that xquic sends without CC or pacing (meant for
++handshake and fastpath traffic). Measured 2026-12-08 on three paths shaped to
++2 Mbit/s each: 1.2 MB in flight against an 8 KB cwnd, 3.5 s SRTT, and 99% of
++one path's packets declared lost; tunnel TCP goodput fell to ~0.03 Mbit/s.
++Now only fastpath streams use that queue. A classified packet joins the
++CC-limited queue (and, when lost, the retransmission queue) and moves forward
++only past classified packets of a less urgent class, so urgency decides which
++packet the next cwnd opening takes, each class stays FIFO and unclassified
++traffic keeps its place.
++
++Per-packet outer DSCP reorders a path wherever the network queues by DSCP:
++an urgent packet overtakes bulk packets queued ahead of it, and the RFC 9002
++packet threshold then declares them lost. MQVPN enables the adaptive
++thresholds (spurious_loss_detect_on) with DscpPriority, but each widening
++comes only after a spurious loss has already cut the window. With the option
++on, a window reduction is now undone when every packet declared lost in its
++epoch is acknowledged after all (RFC 4015 style; Linux undoes the same way).
++The CC callback gains an optional xqc_cong_ctl_undo_reduction, implemented
++for CUBIC; other CCs leave it NULL and behave as before. Measured on three
++paths shaped to 2 Mbit/s by CAKE diffserv8, with ~50 kbit/s of urgent classes
++beside bulk: 3.7 Mbit/s bulk goodput with fixed thresholds, 4.3 with adaptive
++thresholds, against 5.2 when the shaper ignores DSCP.
++
++The undo alone did not close the gap: most reductions also contained real
++drops. Per-tin statistics showed the cause on the path MinRTT gives the
++urgent classes: its bulk tin lost 36% of its packets (3126 of 8667) against
++~4% on the other paths and with priority off. RFC 9002 detection there mixed
++queues: urgent packets in a faster tin were acked first, so the packet
++threshold condemned queued bulk packets, and the urgent classes' short RTT
++became latest_rtt and condemned them by time; the window then swung around
++the real capacity. Loss detection is therefore kept per queue class for
++classified packets (largest acked packet and latest RTT per urgency, the
++reordering thresholds shared). Order holds within a class, so RFC 9002's
++assumptions hold there; unclassified packets keep the path-wide state, and
++without DscpPriority every packet is unclassified and nothing changes.
+diff --git a/openspec/changes/omr-qos-paths/proposal.md b/openspec/changes/omr-qos-paths/proposal.md
+new file mode 100644
+index 0000000..a0e7fb3
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/proposal.md
+@@ -0,0 +1,2 @@
++# OMR shared-tunnel QoS and authenticated endpoint selection
++Use the pinned mqvpn 0.19.2/XQUIC pair to carry the existing ROS class DSCP through shared STREAM/DATAGRAM scheduling and encrypted UDP output. Preserve unconfigured behavior, protocol encoding, congestion control and native validation. Multi-address destination selection remains a platform transport concern. No replacement QUIC/MPTCP protocol or stream scheduler.
+diff --git a/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md b/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md
+new file mode 100644
+index 0000000..e15e6cd
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md
+@@ -0,0 +1,7 @@
++# Requirements
++## Shared output
++With the feature enabled, encrypted packets must retain the highest configured inner class priority among their frames. UDP batches with different classes must not inherit an unrelated batch DSCP. STREAM scheduling uses existing HTTP priority, not a new path scheduler. With the feature disabled, legacy behavior remains unchanged.
++## Paths
++A path chooses only the administrator-admitted interface and remote address. A missing/malformed/insecure endpoint manifest fails closed. A second remote IP must be validated natively within the same QUIC connection. A wrong address must not be reported as an active path. Removal and return must use native lifecycle APIs.
++## Evidence
++Successful process startup or visible path IDs alone do not pass: capture both IPs and actual per-path byte deltas. Record unavailable or failed tests explicitly.
+diff --git a/openspec/changes/omr-qos-paths/tasks.md b/openspec/changes/omr-qos-paths/tasks.md
+new file mode 100644
+index 0000000..1852155
+--- /dev/null
++++ b/openspec/changes/omr-qos-paths/tasks.md
+@@ -0,0 +1,8 @@
++# Tasks
++- [ ] Implement bounded root-owned endpoint manifest and optional POSIX peer override; legacy unchanged.
++- [ ] Preserve native create/drop/re-add/reconnect lifecycle and verify two remote addresses on one connection.
++- [ ] Reuse HTTP stream priority and DATAGRAM metadata for seven user priorities.
++- [ ] Carry DSCP through packet construction/retransmission/batch send and preserve ECN.
++- [ ] Build using harness and sanitizer; run paired unit and endpoint tests.
++- [ ] Verify physical OMR-owned shared tunnel, priority ON/OFF and path recovery.
++- [ ] Export only scoped patches, provenance, compatibility limits and evidence to parent project.
 diff --git a/src/common/xqc_memory_pool.h b/src/common/xqc_memory_pool.h
 index ef4e2ea..2f165aa 100644
 --- a/src/common/xqc_memory_pool.h
@@ -89,6 +193,82 @@ index ef4e2ea..2f165aa 100644
  
  static inline void *
  xqc_palloc_block(xqc_memory_pool_t *pool, size_t size)
+diff --git a/src/congestion_control/xqc_cubic.c b/src/congestion_control/xqc_cubic.c
+index dbf1473..9158587 100644
+--- a/src/congestion_control/xqc_cubic.c
++++ b/src/congestion_control/xqc_cubic.c
+@@ -149,6 +149,7 @@ xqc_cubic_init(void *cong_ctl, xqc_send_ctl_t *ctl_ctx, xqc_cc_params_t cc_param
+     cubic->last_max_cwnd = cubic->init_cwnd;
+     cubic->ssthresh = XQC_CUBIC_MAX_SSTHRESH;
+     cubic->congestion_recovery_start_time = 0;
++    cubic->undo_valid = 0;
+ }
+ 
+ 
+@@ -167,6 +168,12 @@ xqc_cubic_on_lost(void *cong_ctl, xqc_usec_t lost_sent_time)
+     cubic->congestion_recovery_start_time = xqc_monotonic_timestamp();
+     cubic->epoch_start = 0;
+ 
++    cubic->undo_cwnd = cubic->cwnd;
++    cubic->undo_ssthresh = cubic->ssthresh;
++    cubic->undo_last_max_cwnd = cubic->last_max_cwnd;
++    cubic->undo_tcp_cwnd = cubic->tcp_cwnd;
++    cubic->undo_valid = 1;
++
+     /* should we make room for others */
+     if (XQC_CUBIC_FAST_CONVERGENCE && cubic->cwnd < cubic->last_max_cwnd) {
+         /* (1.0f + XQC_CUBIC_BETA) / 2.0f convert to bitwise operations */
+@@ -236,6 +243,27 @@ xqc_cubic_reset_cwnd(void *cong_ctl)
+     cubic->last_max_cwnd = cubic->min_cwnd;
+     /* RFC 9002 Appendix B.8 resets recovery after persistent congestion. */
+     cubic->congestion_recovery_start_time = 0;
++    cubic->undo_valid = 0;
++}
++
++/* The losses behind the last reduction were spurious: return to the window
++ * from before it, as TCP does (RFC 4015, Linux tcp_undo_cwnd_reduction).
++ * The recovery period is kept, so the same epoch is not reduced again, and
++ * the cubic curve restarts from the restored window. */
++static void
++xqc_cubic_undo_reduction(void *cong_ctl)
++{
++    xqc_cubic_t *cubic = (xqc_cubic_t *)(cong_ctl);
++    if (!cubic->undo_valid) {
++        return;
++    }
++    cubic->undo_valid = 0;
++    cubic->cwnd = xqc_max(cubic->cwnd, cubic->undo_cwnd);
++    cubic->ssthresh = xqc_max(cubic->ssthresh, cubic->undo_ssthresh);
++    cubic->last_max_cwnd = xqc_max(cubic->last_max_cwnd, cubic->undo_last_max_cwnd);
++    cubic->tcp_cwnd = xqc_max(cubic->tcp_cwnd, cubic->undo_tcp_cwnd);
++    cubic->tcp_cwnd_cnt = 0;
++    cubic->epoch_start = 0;
+ }
+ 
+ int32_t
+@@ -267,4 +295,5 @@ const xqc_cong_ctrl_callback_t xqc_cubic_cb = {
+     .xqc_cong_ctl_in_slow_start     = xqc_cubic_in_slow_start,
+     .xqc_cong_ctl_restart_from_idle = xqc_cubic_restart_from_idle,
+     .xqc_cong_ctl_in_recovery       = xqc_cubic_in_recovery,
++    .xqc_cong_ctl_undo_reduction    = xqc_cubic_undo_reduction,
+ };
+diff --git a/src/congestion_control/xqc_cubic.h b/src/congestion_control/xqc_cubic.h
+index 8d70fa6..963191a 100644
+--- a/src/congestion_control/xqc_cubic.h
++++ b/src/congestion_control/xqc_cubic.h
+@@ -23,6 +23,12 @@ typedef struct {
+     xqc_usec_t      epoch_start;        /* the moment when congestion switchover begins, in microseconds */
+     xqc_usec_t      min_rtt;
+     xqc_usec_t      congestion_recovery_start_time;
++    /* state before the last multiplicative decrease (undo_reduction) */
++    uint64_t        undo_cwnd;
++    uint64_t        undo_ssthresh;
++    uint64_t        undo_last_max_cwnd;
++    uint64_t        undo_tcp_cwnd;
++    int             undo_valid;
+ } xqc_cubic_t;
+ 
+ extern const xqc_cong_ctrl_callback_t xqc_cubic_cb;
 diff --git a/src/http3/xqc_h3_request.c b/src/http3/xqc_h3_request.c
 index 39e89b1..7601802 100644
 --- a/src/http3/xqc_h3_request.c
@@ -103,7 +283,7 @@ index 39e89b1..7601802 100644
  
  size_t
 diff --git a/src/http3/xqc_h3_stream.c b/src/http3/xqc_h3_stream.c
-index 4987db7..f46f3f3 100644
+index 4987db7..f549867 100644
 --- a/src/http3/xqc_h3_stream.c
 +++ b/src/http3/xqc_h3_stream.c
 @@ -2562,6 +2562,8 @@ xqc_h3_stream_set_priority(xqc_h3_stream_t *h3s, xqc_h3_priority_t *prio)
@@ -115,21 +295,24 @@ index 4987db7..f46f3f3 100644
  
          if (h3s->stream == NULL) {
              xqc_log(h3s->log, XQC_LOG_ERROR, "|transport stream was NULL|stream_id:%ui|",
-@@ -2569,7 +2571,13 @@ xqc_h3_stream_set_priority(xqc_h3_stream_t *h3s, xqc_h3_priority_t *prio)
+@@ -2569,6 +2571,17 @@ xqc_h3_stream_set_priority(xqc_h3_stream_t *h3s, xqc_h3_priority_t *prio)
              return;
          }
  
--        if (h3s->priority.fastpath) {
 +        if (prio->dscp_valid && prio->dscp <= 63 && prio->urgency <= 7) {
 +            h3s->stream->qos_valid = 1;
 +            h3s->stream->qos_urgency = prio->urgency;
 +            h3s->stream->qos_dscp = prio->dscp;
 +        }
 +
-+        if (h3s->priority.fastpath || h3s->stream->qos_valid) {
++        /* A classified stream stays in the congestion-controlled queue:
++         * the high-priority queue is sent without CC or pacing, and putting
++         * every classified stream there let a few Mbit/s path be driven far
++         * past its cwnd (MB in flight, 3 s RTT, most packets lost).  Urgency
++         * orders the CC-limited queue instead (xqc_send_queue.c). */
+         if (h3s->priority.fastpath) {
              xqc_stream_set_priority(h3s->stream, XQC_STREAM_PRI_HIGH);
          }
-         xqc_stream_set_multipath_usage(h3s->stream, h3s->priority.schedule,
 diff --git a/src/tls/xqc_tls_ctx.c b/src/tls/xqc_tls_ctx.c
 index 5287fce..78efe84 100644
 --- a/src/tls/xqc_tls_ctx.c
@@ -288,34 +471,355 @@ index 0d09484..e422d2c 100644
      return XQC_OK;
  }
 diff --git a/src/transport/xqc_packet_out.h b/src/transport/xqc_packet_out.h
-index 65672c2..9c0fc1f 100644
+index 65672c2..419a5bd 100644
 --- a/src/transport/xqc_packet_out.h
 +++ b/src/transport/xqc_packet_out.h
-@@ -117,6 +117,9 @@ typedef struct xqc_packet_out_s {
+@@ -117,6 +117,11 @@ typedef struct xqc_packet_out_s {
      /* WLB scheduler: flow hash for datagram flow-affinity scheduling.
       * Set by application via xqc_conn_set_dgram_flow_hash() before send. */
      uint32_t                po_flow_hash;
++    /* send_ctl loss-detection round that declared this packet lost */
++    uint32_t                po_loss_round;
 +    uint8_t                 po_qos_valid;
 +    uint8_t                 po_urgency;
 +    uint8_t                 po_dscp;
  
      /* Multipath */
      uint16_t                po_path_flag;
+diff --git a/src/transport/xqc_send_ctl.c b/src/transport/xqc_send_ctl.c
+index 0b085fc..7a8e614 100644
+--- a/src/transport/xqc_send_ctl.c
++++ b/src/transport/xqc_send_ctl.c
+@@ -134,6 +134,10 @@ xqc_send_ctl_create(xqc_path_ctx_t *path)
+     send_ctl->ctl_reordering_time_threshold_shift = XQC_kTimeThresholdShift;
+     send_ctl->ctl_first_rtt_sample_time = 0;
+ 
++    for (size_t i = 0; i < XQC_LOSS_CLASSES; i++) {
++        send_ctl->ctl_class_largest_acked[i] = XQC_MAX_UINT64_VALUE;
++        send_ctl->ctl_class_latest_rtt[i] = 0;
++    }
+     for (size_t i = 0; i < XQC_PNS_N; i++) {
+         send_ctl->ctl_largest_acked[i] = XQC_MAX_UINT64_VALUE;
+         send_ctl->ctl_largest_received[i] = XQC_MAX_UINT64_VALUE;
+@@ -224,6 +228,10 @@ xqc_send_ctl_reset(xqc_send_ctl_t *send_ctl)
+     send_ctl->ctl_ack_sent_cnt = 0;
+     send_ctl->ctl_first_rtt_sample_time = 0;
+ 
++    for (size_t i = 0; i < XQC_LOSS_CLASSES; i++) {
++        send_ctl->ctl_class_largest_acked[i] = XQC_MAX_UINT64_VALUE;
++        send_ctl->ctl_class_latest_rtt[i] = 0;
++    }
+     for (size_t i = 0; i < XQC_PNS_N; i++) {
+         send_ctl->ctl_largest_acked[i] = XQC_MAX_UINT64_VALUE;
+         send_ctl->ctl_largest_received[i] = XQC_MAX_UINT64_VALUE;
+@@ -926,6 +934,8 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+ 
+     /* 记录ack info里这条路径发出的最大pn的包 */
+     xqc_packet_number_t path_largest_pkt_num = 0;
++    /* per queue class: send time of its largest newly acked packet */
++    xqc_usec_t class_acked_sent_time[XQC_LOSS_CLASSES] = {0};
+ 
+     xqc_init_sample_before_ack(&send_ctl->sampler);
+ 
+@@ -988,6 +998,17 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+                 }
+             }
+ 
++            unsigned loss_class = xqc_send_ctl_loss_class(pns, packet_out);
++            if (loss_class
++                && (send_ctl->ctl_class_largest_acked[loss_class] == XQC_MAX_UINT64_VALUE
++                    || packet_out->po_pkt.pkt_num > send_ctl->ctl_class_largest_acked[loss_class]))
++            {
++                send_ctl->ctl_class_largest_acked[loss_class] = packet_out->po_pkt.pkt_num;
++                if (!(packet_out->po_flag & XQC_POF_PMTUD_PROBING)) {
++                    class_acked_sent_time[loss_class] = packet_out->po_sent_time;
++                }
++            }
++
+             // 更新 largest_ack_both
+             if (packet_out->po_largest_ack > pn_ctl->ctl_largest_acked_ack[pns]) {
+                 pn_ctl->ctl_largest_acked_ack[pns] = packet_out->po_largest_ack;
+@@ -1016,6 +1037,21 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+                     spurious_loss_sent_time = packet_out->po_sent_time;
+                 }
+                 packet_out->po_flag |= XQC_POF_SPURIOUS_LOSS;
++
++                /* every loss behind the last reduction was spurious */
++                if (send_ctl->ctl_undo_valid
++                    && packet_out->po_loss_round >= send_ctl->ctl_undo_first_round
++                    && send_ctl->ctl_undo_pending > 0
++                    && --send_ctl->ctl_undo_pending == 0)
++                {
++                    send_ctl->ctl_undo_valid = 0;
++                    if (send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction) {
++                        send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction(send_ctl->ctl_cong);
++                        xqc_log(conn->log, XQC_LOG_DEBUG, "|undo spurious reduction|path:%ui|cwnd:%ui|",
++                                send_ctl->ctl_path->path_id,
++                                send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(send_ctl->ctl_cong));
++                    }
++                }
+             }
+ 
+             if (packet_out->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+@@ -1047,6 +1083,14 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+ 
+     send_ctl->ctl_progress_time = ack_recv_time;
+ 
++    if (has_ack_eliciting && ack_on_same_path) {
++        for (unsigned c = 1; c < XQC_LOSS_CLASSES; c++) {
++            if (class_acked_sent_time[c] && ack_recv_time >= class_acked_sent_time[c]) {
++                send_ctl->ctl_class_latest_rtt[c] = ack_recv_time - class_acked_sent_time[c];
++            }
++        }
++    }
++
+     if (update_largest_ack && has_ack_eliciting && ack_on_same_path) {
+         if (!ignore_rtt) {
+             xqc_usec_t sent_time = send_ctl->ctl_largest_acked_sent_time[pns];
+@@ -1455,6 +1499,10 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+     xqc_list_head_t *pos, *next;
+     xqc_packet_out_t *po, *largest_lost = NULL;
+     uint64_t lost_n = 0;
++    /* undo bookkeeping, see ctl_undo_valid */
++    uint32_t loss_round = send_ctl->ctl_loss_round + 1;
++    uint32_t undo_n = 0;
++    int undo_unprovable = 0;
+ 
+     send_ctl->ctl_loss_time[pns] = 0;
+     send_ctl->sampler.loss = 0;
+@@ -1505,9 +1553,27 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+             break;
+         }
+ 
++        /* A classified packet is measured against its own queue class:
++         * acks of its class and their RTT (see ctl_class_largest_acked). */
++        xqc_usec_t po_loss_delay = loss_delay, po_lost_send_time = lost_send_time;
++        xqc_packet_number_t po_lost_pn = lost_pn;
++        unsigned loss_class = xqc_send_ctl_loss_class(pns, po);
++        if (loss_class) {
++            xqc_packet_number_t class_acked = send_ctl->ctl_class_largest_acked[loss_class];
++            xqc_packet_number_t threshold = send_ctl->ctl_reordering_packet_threshold;
++            po_lost_pn = class_acked != XQC_MAX_UINT64_VALUE && class_acked >= threshold
++                         ? class_acked - threshold : XQC_MAX_UINT64_VALUE;
++            if (send_ctl->ctl_class_latest_rtt[loss_class]) {
++                po_loss_delay = xqc_max(send_ctl->ctl_class_latest_rtt[loss_class], send_ctl->ctl_srtt);
++                po_loss_delay += po_loss_delay >> send_ctl->ctl_reordering_time_threshold_shift;
++                po_loss_delay = xqc_max(po_loss_delay, XQC_kGranularity * 1000);
++                po_lost_send_time = now > po_loss_delay ? now - po_loss_delay : 0;
++            }
++        }
++
+         /* Mark packet as lost, or set time when it should be marked. */
+-        if (po->po_sent_time <= lost_send_time
+-			|| (lost_pn != XQC_MAX_UINT64_VALUE && po->po_pkt.pkt_num <= lost_pn))
++        if (po->po_sent_time <= po_lost_send_time
++			|| (po_lost_pn != XQC_MAX_UINT64_VALUE && po->po_pkt.pkt_num <= po_lost_pn))
+ 		{
+             if (po->po_flag & XQC_POF_IN_FLIGHT) {
+ 
+@@ -1613,17 +1679,24 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+                      * counters below this branch still bump. */
+                     if (xqc_loss_replay_should_suppress(conn, po)) {
+                         xqc_send_queue_maybe_remove_unacked(po, conn->conn_send_queue, NULL);
++                        undo_unprovable = 1;
+ 
+                     } else if (xqc_conn_pmtud_split_lost(conn, po) == XQC_OK) {
+                         /* too large since a PMTUD black hole: its data went
+                          * into new packets of the current size */
+                         xqc_send_queue_maybe_remove_unacked(po, conn->conn_send_queue, NULL);
++                        undo_unprovable = 1;
+ 
+                     } else {
++                        /* the original stays unacked: its late ACK proves
++                         * the loss spurious */
+                         xqc_send_queue_copy_to_lost(po, send_queue, XQC_TRUE);
++                        po->po_loss_round = loss_round;
++                        undo_n++;
+                     }
+ 
+                 } else {
++                    undo_unprovable = 1;
+                     if (po->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+                         xqc_send_ctl_on_dgram_dropped(conn, po);
+                         xqc_send_queue_maybe_remove_unacked(po, conn->conn_send_queue, NULL);
+@@ -1640,9 +1713,9 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+ 
+                 xqc_log(conn->log, XQC_LOG_DEBUG, "|mark lost|pns:%d|pkt_num:%ui|"
+                         "lost_pn:%ui|po_sent_time:%ui|lost_send_time:%ui|loss_delay:%ui|frame:%s|repair:%d|",
+-                        pns, po->po_pkt.pkt_num, lost_pn, po->po_sent_time, lost_send_time, loss_delay,
++                        pns, po->po_pkt.pkt_num, po_lost_pn, po->po_sent_time, po_lost_send_time, po_loss_delay,
+                         xqc_frame_type_2_str(conn->engine, po->po_frame_types), XQC_NEED_REPAIR(po->po_frame_types));
+-                xqc_log_event(conn->log, REC_PACKET_LOST, po, lost_pn, lost_send_time, loss_delay);
++                xqc_log_event(conn->log, REC_PACKET_LOST, po, po_lost_pn, po_lost_send_time, po_loss_delay);
+ 
+             } else {
+                 xqc_log(conn->log, XQC_LOG_DEBUG, "|it's a copy of origin pkt|acked:%d|origin_acked:%d|origin_ref_cnt:%d|",
+@@ -1660,10 +1733,10 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+ 
+         } else {
+             if (send_ctl->ctl_loss_time[pns] == 0) {
+-                send_ctl->ctl_loss_time[pns] = po->po_sent_time + loss_delay;
++                send_ctl->ctl_loss_time[pns] = po->po_sent_time + po_loss_delay;
+ 
+             } else {
+-                send_ctl->ctl_loss_time[pns] = xqc_min(send_ctl->ctl_loss_time[pns], po->po_sent_time + loss_delay);
++                send_ctl->ctl_loss_time[pns] = xqc_min(send_ctl->ctl_loss_time[pns], po->po_sent_time + po_loss_delay);
+             }
+         }
+     }
+@@ -1691,7 +1764,24 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+          * enter loss recovery here
+          */
+         xqc_log(conn->log, XQC_LOG_DEBUG, "|OnLostDetection|largest_lost sent time: %lu|", largest_lost->po_sent_time);
++        uint64_t cwnd_before = send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(send_ctl->ctl_cong);
+         xqc_send_ctl_congestion_event(send_ctl, largest_lost->po_sent_time);
++        send_ctl->ctl_loss_round = loss_round;
++        if (conn->conn_settings.spurious_loss_detect_on) {
++            if (send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(send_ctl->ctl_cong) < cwnd_before) {
++                /* this round started a new reduction */
++                send_ctl->ctl_undo_first_round = loss_round;
++                send_ctl->ctl_undo_pending = undo_n;
++                send_ctl->ctl_undo_valid = undo_n > 0 && !undo_unprovable;
++
++            } else {
++                /* more losses of the epoch already reduced for */
++                send_ctl->ctl_undo_pending += undo_n;
++                if (undo_unprovable) {
++                    send_ctl->ctl_undo_valid = 0;
++                }
++            }
++        }
+ 
+         if (send_ctl->ctl_first_rtt_sample_time == 0) {
+             goto pmtud;
+@@ -1703,6 +1793,7 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+         {
+             /* For loss-based CCs, it means we are gonna slow start again. */
+             send_ctl->ctl_max_bytes_in_flight = 0;
++            send_ctl->ctl_undo_valid = 0;
+ 
+             /*
+              * RFC 9002 Section 5.2: "Endpoints SHOULD set the min_rtt to
+@@ -2408,6 +2499,16 @@ xqc_send_ctl_ack_received_in_pns(xqc_send_ctl_t *send_ctl, xqc_pkt_num_space_t p
+     return send_ctl->ctl_largest_acked_sent_time[pns] > 0;
+ }
+ 
++/* queue class of a packet for loss detection, 0 = path-wide state */
++unsigned
++xqc_send_ctl_loss_class(xqc_pkt_num_space_t pns, const xqc_packet_out_t *po)
++{
++    if (pns != XQC_PNS_APP_DATA || !po->po_qos_valid) {
++        return 0;
++    }
++    return 1 + xqc_min(po->po_urgency, XQC_LOSS_CLASSES - 2);
++}
++
+ xqc_packet_number_t
+ xqc_send_ctl_get_lost_sent_pn(xqc_send_ctl_t *send_ctl, xqc_pkt_num_space_t pns)
+ {
+diff --git a/src/transport/xqc_send_ctl.h b/src/transport/xqc_send_ctl.h
+index c1829fe..7b81e49 100644
+--- a/src/transport/xqc_send_ctl.h
++++ b/src/transport/xqc_send_ctl.h
+@@ -15,6 +15,7 @@
+ #include <math.h>
+ 
+ #define XQC_kPacketThreshold                3
++#define XQC_LOSS_CLASSES                    9  /* 0 unused: path-wide state */
+ #define XQC_kTimeThresholdShift             3
+ #define XQC_kPersistentCongestionThreshold  3
+ 
+@@ -189,6 +190,26 @@ typedef struct xqc_send_ctl_s {
+     xqc_packet_number_t         ctl_reordering_packet_threshold;
+     int32_t                     ctl_reordering_time_threshold_shift;
+ 
++    /* Undo of a window reduction caused only by spurious losses
++     * (spurious_loss_detect_on).  Each detection round that declares losses
++     * gets a number; the packets it declares lost carry it.  The reduction
++     * is undone when every packet declared lost since the round that caused
++     * it has been acknowledged after all. */
++    /* Loss detection per queue class of classified (DscpPriority) packets,
++     * index 1 + RFC 9218 urgency.  Their outer DSCP sends each class through
++     * its own network queue, which keeps order only within the class: a
++     * packet threshold counted against faster classes, or a time threshold
++     * from their RTT, declares queued bulk packets lost.  Unclassified
++     * packets keep the path-wide RFC 9002 state, so without DscpPriority
++     * nothing changes. */
++    xqc_packet_number_t         ctl_class_largest_acked[XQC_LOSS_CLASSES];
++    xqc_usec_t                  ctl_class_latest_rtt[XQC_LOSS_CLASSES];
++
++    uint32_t                    ctl_loss_round;
++    uint32_t                    ctl_undo_first_round;
++    uint32_t                    ctl_undo_pending;
++    uint8_t                     ctl_undo_valid;
++
+     xqc_sample_t                sampler;
+ 
+     xqc_send_ctl_info_t         ctl_info;
+@@ -345,6 +366,8 @@ void xqc_send_ctl_rearm_ld_timer(xqc_send_ctl_t *send_ctl);
+ 
+ xqc_bool_t xqc_send_ctl_ack_received_in_pns(xqc_send_ctl_t *send_ctl, xqc_pkt_num_space_t pns);
+ 
++unsigned xqc_send_ctl_loss_class(xqc_pkt_num_space_t pns, const xqc_packet_out_t *po);
++
+ xqc_packet_number_t xqc_send_ctl_get_lost_sent_pn(xqc_send_ctl_t *send_ctl, xqc_pkt_num_space_t pns);
+ 
+ xqc_packet_number_t xqc_send_ctl_get_pkt_num_gap(xqc_send_ctl_t *send_ctl, xqc_pkt_num_space_t pns, xqc_packet_number_t front, xqc_packet_number_t back);
 diff --git a/src/transport/xqc_send_queue.c b/src/transport/xqc_send_queue.c
-index f707669..00e7523 100644
+index f707669..742909d 100644
 --- a/src/transport/xqc_send_queue.c
 +++ b/src/transport/xqc_send_queue.c
-@@ -172,6 +172,9 @@ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned
+@@ -171,8 +171,16 @@ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned
+         return NULL;
      }
      
-     if (stream->stream_priority == XQC_STREAM_PRI_HIGH) {
-+        packet_out->po_qos_valid = stream->qos_valid;
++    if (stream->qos_valid) {
++        packet_out->po_qos_valid = 1;
 +        packet_out->po_urgency = stream->qos_urgency;
 +        packet_out->po_dscp = stream->qos_dscp;
++    }
+     if (stream->stream_priority == XQC_STREAM_PRI_HIGH) {
          xqc_send_queue_move_to_high_pri(&packet_out->po_list, send_queue);
++
++    } else if (packet_out->po_qos_valid) {
++        xqc_send_queue_order_by_urgency(&packet_out->po_list, list);
      }
  
-@@ -357,7 +360,24 @@ xqc_send_queue_move_to_tail(xqc_list_head_t *pos, xqc_list_head_t *head)
+     if (pkt_type == XQC_PTYPE_0RTT) {
+@@ -354,10 +362,57 @@ xqc_send_queue_move_to_tail(xqc_list_head_t *pos, xqc_list_head_t *head)
+     xqc_list_add_tail(pos, head);
+ }
+ 
++/* Move the packet at pos, just added at the tail of head, forward past the
++ * classified packets of a less urgent class (a larger RFC 9218 urgency).  It
++ * never passes an unclassified packet or one of its own or a more urgent
++ * class, so each class stays FIFO and native traffic keeps its order.  The
++ * list stays congestion controlled: only which packet the next cwnd opening
++ * takes changes.  Scanning from the tail stops at once in the common case of
++ * a class following its own packets. */
++void
++xqc_send_queue_order_by_urgency(xqc_list_head_t *pos, xqc_list_head_t *head)
++{
++    xqc_packet_out_t *packet, *queued;
++    xqc_list_head_t *it;
++
++    packet = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++    if (!packet->po_qos_valid) {
++        return;
++    }
++    for (it = pos->prev; it != head; it = it->prev) {
++        queued = xqc_list_entry(it, xqc_packet_out_t, po_list);
++        if (!queued->po_qos_valid || queued->po_urgency <= packet->po_urgency) {
++            break;
++        }
++    }
++    if (it == pos->prev) {
++        return;
++    }
++    xqc_list_del_init(pos);
++    xqc_list_add(pos, it);
++}
++
  void
  xqc_send_queue_move_to_high_pri(xqc_list_head_t *pos, xqc_send_queue_t *send_queue)
  {
@@ -339,6 +843,27 @@ index f707669..00e7523 100644
 +    }
      xqc_list_add_tail(pos, &send_queue->sndq_send_packets_high_pri);
  }
+ 
+@@ -381,6 +436,7 @@ xqc_send_queue_copy_to_lost(xqc_packet_out_t *packet_out, xqc_send_queue_t *send
+     }
+ 
+     xqc_send_queue_insert_lost(&new_po->po_list, &send_queue->sndq_lost_packets);
++    xqc_send_queue_order_by_urgency(&new_po->po_list, &send_queue->sndq_lost_packets);
+     send_queue->sndq_packets_used++;
+     if (mark_retrans) {
+         packet_out->po_flag |= XQC_POF_RETRANSED;
+diff --git a/src/transport/xqc_send_queue.h b/src/transport/xqc_send_queue.h
+index da7432f..f09a8b4 100644
+--- a/src/transport/xqc_send_queue.h
++++ b/src/transport/xqc_send_queue.h
+@@ -87,6 +87,8 @@ void xqc_send_queue_move_to_head(xqc_list_head_t *pos, xqc_list_head_t *head);
+ void xqc_send_queue_move_to_tail(xqc_list_head_t *pos, xqc_list_head_t *head);
+ void xqc_send_queue_move_to_high_pri(xqc_list_head_t *pos, xqc_send_queue_t *send_queue);
+ 
++void xqc_send_queue_order_by_urgency(xqc_list_head_t *pos, xqc_list_head_t *head);
++
+ void xqc_send_queue_copy_to_lost(xqc_packet_out_t *packet_out, xqc_send_queue_t *send_queue, xqc_bool_t mark_retrans);
+ void xqc_send_queue_copy_to_probe(xqc_packet_out_t *packet_out, xqc_send_queue_t *send_queue, xqc_path_ctx_t *path);
  
 diff --git a/src/transport/xqc_stream.c b/src/transport/xqc_stream.c
 index 2279bd6..00f019d 100644
@@ -373,15 +898,26 @@ index 3ccd004..eefe06a 100644
          xqc_flag_t enable_fec;
  
 diff --git a/tests/unittest/main.c b/tests/unittest/main.c
-index 8c14f76..dcdf0b1 100644
+index 8c14f76..e9cfb6c 100644
 --- a/tests/unittest/main.c
 +++ b/tests/unittest/main.c
-@@ -500,6 +500,12 @@ main(int argc, char *argv[])
+@@ -466,6 +466,8 @@ main(int argc, char *argv[])
+                         xqc_test_cubic_persistent_congestion_reset)
+         || !CU_add_test(pSuite, "xqc_test_cubic_reordered_ack_in_recovery",
+                         xqc_test_cubic_reordered_ack_in_recovery)
++        || !CU_add_test(pSuite, "xqc_test_cubic_undo_spurious_reduction",
++                        xqc_test_cubic_undo_spurious_reduction)
+         || !CU_add_test(pSuite, "xqc_test_bbr_init_cwnd",
+                         xqc_test_bbr_init_cwnd)
+         || !CU_add_test(pSuite, "xqc_test_bbr_init_cwnd_override",
+@@ -500,6 +502,14 @@ main(int argc, char *argv[])
          || !CU_add_test(pSuite, "xqc_test_crypto_in_0rtt_emits_connection_close", xqc_test_crypto_in_0rtt_emits_connection_close)
          || !CU_add_test(pSuite, "xqc_test_crypto", xqc_test_crypto)
          || !CU_add_test(pSuite, "xqc_test_hp_sample_boundary", xqc_test_hp_sample_boundary)
 +        || !CU_add_test(pSuite, "xqc_test_packet_qos_order_and_copy",
 +                        xqc_test_packet_qos_order_and_copy)
++        || !CU_add_test(pSuite, "xqc_test_packet_qos_order_cc_queue",
++                        xqc_test_packet_qos_order_cc_queue)
 +        || !CU_add_test(pSuite, "xqc_test_packet_qos_invalid_and_default",
 +                        xqc_test_packet_qos_invalid_and_default)
 +        || !CU_add_test(pSuite, "xqc_test_large_pool_alignment_and_overflow",
@@ -389,11 +925,84 @@ index 8c14f76..dcdf0b1 100644
          || !CU_add_test(pSuite, "xqc_test_rfc9001_chacha20_hp_mask",
                          xqc_test_rfc9001_chacha20_hp_mask)
          || !CU_add_test(pSuite, "xqc_test_rfc9001_chacha20_hp_unaligned_sample",
+@@ -832,6 +842,8 @@ main(int argc, char *argv[])
+         || !CU_add_test(pSuite,
+                         "xqc_test_path_validation_timer_not_extended_by_packet",
+                         xqc_test_path_validation_timer_not_extended_by_packet)
++        || !CU_add_test(pSuite, "xqc_test_send_ctl_loss_per_queue_class",
++                        xqc_test_send_ctl_loss_per_queue_class)
+         || !CU_add_test(pSuite, "xqc_test_send_ctl_update_rtt_ack_delay_cap",
+                         xqc_test_send_ctl_update_rtt_ack_delay_cap)
+         || !CU_add_test(pSuite,
+diff --git a/tests/unittest/xqc_cubic_test.c b/tests/unittest/xqc_cubic_test.c
+index 0df1da1..31f16de 100644
+--- a/tests/unittest/xqc_cubic_test.c
++++ b/tests/unittest/xqc_cubic_test.c
+@@ -227,3 +227,48 @@ xqc_test_cubic_reordered_ack_in_recovery()
+ 
+     CU_ASSERT_EQUAL(cubic.cwnd, cwnd);
+ }
++
++/* Undo of a reduction whose losses proved spurious (RFC 4015 style): the
++ * window returns to its value before the reduction, a second loss in the same
++ * recovery period does not replace the snapshot, and an undo is used once. */
++void
++xqc_test_cubic_undo_spurious_reduction()
++{
++    xqc_cubic_t     cubic;
++    xqc_cc_params_t params = {0};
++    uint64_t        before, ssthresh_before;
++
++    xqc_cubic_cb.xqc_cong_ctl_init(&cubic, NULL, params);
++    cubic.cwnd = 100 * XQC_CUBIC_TEST_MSS;
++    cubic.tcp_cwnd = cubic.cwnd;
++    before = cubic.cwnd;
++    ssthresh_before = cubic.ssthresh;
++
++    /* nothing to undo before a reduction */
++    xqc_cubic_cb.xqc_cong_ctl_undo_reduction(&cubic);
++    CU_ASSERT_EQUAL(cubic.cwnd, before);
++
++    xqc_cubic_cb.xqc_cong_ctl_on_lost(&cubic, 1);
++    CU_ASSERT_TRUE(cubic.cwnd < before);
++    /* sent before the recovery start: same epoch, no new snapshot */
++    xqc_cubic_cb.xqc_cong_ctl_on_lost(&cubic, 1);
++
++    xqc_cubic_cb.xqc_cong_ctl_undo_reduction(&cubic);
++    CU_ASSERT_EQUAL(cubic.cwnd, before);
++    CU_ASSERT_EQUAL(cubic.tcp_cwnd, before);
++    CU_ASSERT_EQUAL(cubic.ssthresh, ssthresh_before);
++    CU_ASSERT_EQUAL(cubic.last_max_cwnd, before);
++    CU_ASSERT_EQUAL(cubic.epoch_start, 0);
++
++    /* used once */
++    cubic.cwnd = 10 * XQC_CUBIC_TEST_MSS;
++    xqc_cubic_cb.xqc_cong_ctl_undo_reduction(&cubic);
++    CU_ASSERT_EQUAL(cubic.cwnd, 10 * XQC_CUBIC_TEST_MSS);
++
++    /* persistent congestion discards the snapshot */
++    cubic.cwnd = before;
++    xqc_cubic_cb.xqc_cong_ctl_on_lost(&cubic, xqc_monotonic_timestamp() + 1000000);
++    xqc_cubic_cb.xqc_cong_ctl_reset_cwnd(&cubic);
++    xqc_cubic_cb.xqc_cong_ctl_undo_reduction(&cubic);
++    CU_ASSERT_EQUAL(cubic.cwnd, cubic.min_cwnd);
++}
+diff --git a/tests/unittest/xqc_cubic_test.h b/tests/unittest/xqc_cubic_test.h
+index 7ed84a8..9efe578 100644
+--- a/tests/unittest/xqc_cubic_test.h
++++ b/tests/unittest/xqc_cubic_test.h
+@@ -11,5 +11,6 @@ void xqc_test_cubic_loss_ssthresh_min_clamp ();
+ void xqc_test_cubic_init_cwnd ();
+ void xqc_test_cubic_persistent_congestion_reset ();
+ void xqc_test_cubic_reordered_ack_in_recovery ();
++void xqc_test_cubic_undo_spurious_reduction ();
+ 
+ #endif /* _XQC_CUBIC_TEST_H_INCLUDED_ */
 diff --git a/tests/unittest/xqc_packet_test.c b/tests/unittest/xqc_packet_test.c
-index 92aac94..b5fd40b 100644
+index 92aac94..5f30848 100644
 --- a/tests/unittest/xqc_packet_test.c
 +++ b/tests/unittest/xqc_packet_test.c
-@@ -19,6 +19,87 @@
+@@ -19,6 +19,117 @@
  #include "src/transport/xqc_packet_out.h"
  #include "src/transport/xqc_frame_parser.h"
  #include "src/transport/xqc_recv_record.h"
@@ -461,6 +1070,36 @@ index 92aac94..b5fd40b 100644
 +    xqc_packet_out_destroy(dst);
 +}
 +
++/* Classified packets in the congestion-controlled queue: a packet moves
++ * forward only past less urgent classified packets, never past an
++ * unclassified packet or its own or a more urgent class. */
++void
++xqc_test_packet_qos_order_cc_queue(void)
++{
++    xqc_list_head_t head;
++    xqc_packet_out_t packets[7] = {0};
++    xqc_list_head_t *pos;
++    /* queue order of arrival: u4, u4, plain, u4, u2, u1, u3 */
++    int valid[] = {1, 1, 0, 1, 1, 1, 1};
++    int urgency[] = {4, 4, 0, 4, 2, 1, 3};
++    unsigned expected[] = {0, 1, 2, 5, 4, 6, 3};
++    unsigned i;
++
++    xqc_init_list_head(&head);
++    for (i = 0; i < 7; i++) {
++        xqc_init_list_head(&packets[i].po_list);
++        packets[i].po_qos_valid = valid[i];
++        packets[i].po_urgency = urgency[i];
++        xqc_list_add_tail(&packets[i].po_list, &head);
++        xqc_send_queue_order_by_urgency(&packets[i].po_list, &head);
++    }
++    i = 0;
++    xqc_list_for_each(pos, &head) {
++        CU_ASSERT_PTR_EQUAL(pos, &packets[expected[i++]].po_list);
++    }
++    CU_ASSERT_EQUAL(i, 7);
++}
++
 +void
 +xqc_test_packet_qos_invalid_and_default(void)
 +{
@@ -482,69 +1121,86 @@ index 92aac94..b5fd40b 100644
  
  #define XQC_TEST_SHORT_HEADER_PACKET_A "\x40\xAB\x3f\x12\x0a\xcd\xef\x00\x89"
 diff --git a/tests/unittest/xqc_packet_test.h b/tests/unittest/xqc_packet_test.h
-index 37ec422..1f004d0 100644
+index 37ec422..2a0e2e1 100644
 --- a/tests/unittest/xqc_packet_test.h
 +++ b/tests/unittest/xqc_packet_test.h
-@@ -10,6 +10,9 @@ void xqc_test_long_header_packet_parse_cid();
+@@ -10,6 +10,10 @@ void xqc_test_long_header_packet_parse_cid();
  void xqc_test_client_discards_received_zero_rtt(void);
  void xqc_test_server_buffers_received_zero_rtt(void);
  void xqc_test_packet_out_remained_size(void);
 +void xqc_test_packet_qos_order_and_copy(void);
++void xqc_test_packet_qos_order_cc_queue(void);
 +void xqc_test_packet_qos_invalid_and_default(void);
 +void xqc_test_large_pool_alignment_and_overflow(void);
  void xqc_test_packet_encrypt_hp_sample_boundary();
  void xqc_test_empty_pkt();
  void xqc_test_stateless_reset_parse_boundary(void);
-diff --git a/openspec/changes/omr-qos-paths/design.md b/openspec/changes/omr-qos-paths/design.md
-new file mode 100644
-index 0000000..e371882
---- /dev/null
-+++ b/openspec/changes/omr-qos-paths/design.md
-@@ -0,0 +1,12 @@
-+# Design
-+The parent project explicitly pins mqvpn 74e2cd09b1cc811902e795a597390ceef503ad7e and XQUIC 1e117b540cd78914ea8216ebc7653bf04fc3f01f; retain these bases instead of migrating to current main. Private scoped branches feature/omr-qos-paths and dev/omr-qos-paths preserve originals. No publication is requested.
-+MQVPN's platform applies a private endpoint manifest to its borrowed POSIX transport. Core remains sans-I/O. Path challenge, IDs, teardown and CC remain native. Existing HTTP priority (RFC9218) maps configured inner DSCP to STREAM urgency. Packet-local metadata carries the selected DSCP to the output callback, with GSO/mmsg explicitly rejected while classification is enabled; each send contains one QoS-marked packet. Default-off metadata must preserve ECN and recovery behavior. Pinned-pair structs may grow; no speculative exported functions.
-+Tests: paired mapping/batch/error unit cases, Debug clang Werror ASan/UBSan, full XQUIC CUnit via scripts/validate.sh, MQVPN Debug ctest, native netns lifecycle suite, two destination IPs on one connection plus path validation and actual byte counts, bidirectional class capture/tc and priority ON/OFF under bulk load. Endpoint cases are integration tests in parent tests; no new shared case_test.sh numeric selectors are allocated. Existing selector coverage gaps must be reported.
+diff --git a/tests/unittest/xqc_send_ctl_test.c b/tests/unittest/xqc_send_ctl_test.c
+index c423076..9ee96a5 100644
+--- a/tests/unittest/xqc_send_ctl_test.c
++++ b/tests/unittest/xqc_send_ctl_test.c
+@@ -1220,3 +1220,52 @@ xqc_test_send_ctl_key_phase_acked_by_sent_packet_only(void)
+ 
+     xqc_engine_destroy(conn->engine);
+ }
 +
-+Full XQUIC UBSan (rather than only sanitized MQVPN) exposed pre-existing
-+large-pool allocation returning a zero-array member at offset 12 on LP64,
-+misaligning connections. Preserve the allocation-list layout but align the
-+returned payload to XQC_ALIGNMENT with bounded padding and overflow rejection.
-+Also avoid memcpy(NULL, ..., 0) in the first ALPN registration. These local
-+memory fixes do not change wire behavior; add regression coverage and rerun
-+the complete sanitizer build before deployment.
-diff --git a/openspec/changes/omr-qos-paths/proposal.md b/openspec/changes/omr-qos-paths/proposal.md
-new file mode 100644
-index 0000000..a0e7fb3
---- /dev/null
-+++ b/openspec/changes/omr-qos-paths/proposal.md
-@@ -0,0 +1,2 @@
-+# OMR shared-tunnel QoS and authenticated endpoint selection
-+Use the pinned mqvpn 0.19.2/XQUIC pair to carry the existing ROS class DSCP through shared STREAM/DATAGRAM scheduling and encrypted UDP output. Preserve unconfigured behavior, protocol encoding, congestion control and native validation. Multi-address destination selection remains a platform transport concern. No replacement QUIC/MPTCP protocol or stream scheduler.
-diff --git a/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md b/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md
-new file mode 100644
-index 0000000..e15e6cd
---- /dev/null
-+++ b/openspec/changes/omr-qos-paths/specs/outer-qos/spec.md
-@@ -0,0 +1,7 @@
-+# Requirements
-+## Shared output
-+With the feature enabled, encrypted packets must retain the highest configured inner class priority among their frames. UDP batches with different classes must not inherit an unrelated batch DSCP. STREAM scheduling uses existing HTTP priority, not a new path scheduler. With the feature disabled, legacy behavior remains unchanged.
-+## Paths
-+A path chooses only the administrator-admitted interface and remote address. A missing/malformed/insecure endpoint manifest fails closed. A second remote IP must be validated natively within the same QUIC connection. A wrong address must not be reported as an active path. Removal and return must use native lifecycle APIs.
-+## Evidence
-+Successful process startup or visible path IDs alone do not pass: capture both IPs and actual per-path byte deltas. Record unavailable or failed tests explicitly.
-diff --git a/openspec/changes/omr-qos-paths/tasks.md b/openspec/changes/omr-qos-paths/tasks.md
-new file mode 100644
-index 0000000..1852155
---- /dev/null
-+++ b/openspec/changes/omr-qos-paths/tasks.md
-@@ -0,0 +1,8 @@
-+# Tasks
-+- [ ] Implement bounded root-owned endpoint manifest and optional POSIX peer override; legacy unchanged.
-+- [ ] Preserve native create/drop/re-add/reconnect lifecycle and verify two remote addresses on one connection.
-+- [ ] Reuse HTTP stream priority and DATAGRAM metadata for seven user priorities.
-+- [ ] Carry DSCP through packet construction/retransmission/batch send and preserve ECN.
-+- [ ] Build using harness and sanitizer; run paired unit and endpoint tests.
-+- [ ] Verify physical OMR-owned shared tunnel, priority ON/OFF and path recovery.
-+- [ ] Export only scoped patches, provenance, compatibility limits and evidence to parent project.
++
++/*
++ * Loss detection per queue class (DscpPriority).  A bulk packet queued
++ * behind its own class is not lost because packets of a faster class were
++ * acked after it, nor by the faster class's RTT; an unclassified packet keeps
++ * the path-wide RFC 9002 rule.
++ */
++void
++xqc_test_send_ctl_loss_per_queue_class(void)
++{
++    xqc_connection_t *conn = test_engine_connect();
++    CU_ASSERT_FATAL(conn != NULL);
++    xqc_send_ctl_t *send_ctl = conn->conn_initial_path->path_send_ctl;
++    CU_ASSERT_FATAL(send_ctl != NULL);
++    xqc_usec_t now = 1000000;
++
++    send_ctl->ctl_srtt = 10000;
++    send_ctl->ctl_latest_rtt = 10000;
++    send_ctl->ctl_largest_acked[XQC_PNS_APP_DATA] = 100;   /* fast class */
++    send_ctl->ctl_reordering_packet_threshold = XQC_kPacketThreshold;
++    send_ctl->ctl_reordering_time_threshold_shift = XQC_kTimeThresholdShift;
++
++    xqc_packet_out_t bulk_class = {0};
++    bulk_class.po_qos_valid = 1;
++    bulk_class.po_urgency = 4;
++    unsigned c = xqc_send_ctl_loss_class(XQC_PNS_APP_DATA, &bulk_class);
++    CU_ASSERT_EQUAL(c, 5);
++    CU_ASSERT_EQUAL(xqc_send_ctl_loss_class(XQC_PNS_HSK, &bulk_class), 0);
++    send_ctl->ctl_class_largest_acked[c] = 50;
++    send_ctl->ctl_class_latest_rtt[c] = 50000;  /* its queue adds 40 ms */
++
++    xqc_packet_out_t *po = xqc_test_send_ctl_seed_lost_packet(conn, 90, now - 20000);
++    CU_ASSERT_FATAL(po != NULL);
++    po->po_qos_valid = 1;
++    po->po_urgency = 4;
++    xqc_send_ctl_detect_lost(send_ctl, conn->conn_send_queue, XQC_PNS_APP_DATA, now);
++    CU_ASSERT_EQUAL(conn->detected_loss_cnt, 0);
++    /* armed at its class RTT: 50 ms * 9/8 after it was sent */
++    CU_ASSERT_EQUAL(send_ctl->ctl_loss_time[XQC_PNS_APP_DATA], now - 20000 + 56250);
++
++    /* unclassified: path-wide packet threshold, lost */
++    po = xqc_test_send_ctl_seed_lost_packet(conn, 91, now - 20000);
++    CU_ASSERT_FATAL(po != NULL);
++    xqc_send_ctl_detect_lost(send_ctl, conn->conn_send_queue, XQC_PNS_APP_DATA, now);
++    CU_ASSERT_EQUAL(conn->detected_loss_cnt, 1);
++
++    xqc_engine_destroy(conn->engine);
++}
+diff --git a/tests/unittest/xqc_send_ctl_test.h b/tests/unittest/xqc_send_ctl_test.h
+index 9497283..dd2bca3 100644
+--- a/tests/unittest/xqc_send_ctl_test.h
++++ b/tests/unittest/xqc_send_ctl_test.h
+@@ -37,6 +37,7 @@ void xqc_test_send_ctl_update_rtt_rejects_below_min_rtt(void);
+  * RFC 9002 Section 6.1.2 recommends a 1 ms timer granularity. Verify that
+  * time-threshold loss detection fires at that boundary, but not before it.
+  */
++void xqc_test_send_ctl_loss_per_queue_class(void);
+ void xqc_test_send_ctl_granularity_marks_at_boundary(void);
+ void xqc_test_send_ctl_granularity_defers_before_boundary(void);
+ 

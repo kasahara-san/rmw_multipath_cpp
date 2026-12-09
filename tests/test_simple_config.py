@@ -195,6 +195,42 @@ def test_sequential_pairing_follows_the_fixed_side(monkeypatch, tmp_path):
     assert load(robot)["node"]["role"] == "server"
 
 
+def _set(path, **node):
+    source = json5.loads(path.read_text())
+    source["node"].update(node)
+    path.write_text(json.dumps(source))
+
+
+def test_robot_adopts_the_control_domain_in_either_order(monkeypatch, tmp_path):
+    for control_first in (True, False):
+        directory = tmp_path / str(control_first)
+        directory.mkdir()
+        control, robot = _pair_files(monkeypatch, directory)
+        _set(control, role="server", ros_domain_id=0, logical_domain=0)
+        _set(robot, ros_domain_id=10)          # its logical_domain defaults to 10
+        steps = [(robot, control), (control, robot)]
+        for source, target in (steps if control_first else steps[::-1]):
+            onboarding.add_peer(onboarding.pairing_code(str(source)), str(target))
+        assert load(robot)["node"]["logical_domain"] == 0
+        assert load(robot)["node"]["ros_domain_id"] == 10
+        assert load(control)["node"]["logical_domain"] == 0
+
+
+def test_a_paired_robot_can_show_its_code_again(monkeypatch, tmp_path):
+    control, robot = _pair_files(monkeypatch, tmp_path)
+    _set(control, role="server")
+    onboarding.add_peer(onboarding.pairing_code(str(control)), str(robot))
+    onboarding.add_peer(onboarding.pairing_code(str(robot)), str(control))
+    # Re-pairing (e.g. after rebuilding the robot) uses the same code again.
+    onboarding.add_peer(onboarding.pairing_code(str(robot)), str(control))
+    assert [p["id"] for p in load(control)["peers"]] == ["robot"]
+    other = tmp_path / "other.json5"
+    onboarding.init(other, node_id="other")
+    _set(other, role="server")
+    with pytest.raises(ConfigError, match="exactly one server"):
+        onboarding.add_peer(onboarding.pairing_code(str(other)), str(robot))
+
+
 def test_two_fixed_servers_are_rejected(monkeypatch, tmp_path):
     control, robot = _pair_files(monkeypatch, tmp_path)
     for path in (control, robot):

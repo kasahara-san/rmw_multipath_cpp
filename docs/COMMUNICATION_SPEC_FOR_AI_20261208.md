@@ -164,7 +164,7 @@ udp/10.249.0.1:28002?prio=3;rel=0#dscp=0x68     state のデータ用UDPレー�
 
 【既知の問題】queue_size は「Zenohの優先度ごと」に1つしかないため、同じpriorityのクラスが複数あると、設定ファイル上で後に書かれたクラスの値で上書きされる。現在は command（queue_size 8）と history（既定2）が両方 priority 1 なので、生成された real_time キューは 2 になっている（commandの8は反映されていない）。
 
-その他のZenohリンク設定【設定値】: lease 60000 ms、keep_alive 2、batch_size 1024、batching無効、drop時の待ち `wait_before_drop` 1000 / フラグメント 50000、block時の切断待ち `wait_before_close` 5000000（Zenoh 1.xではマイクロ秒単位と理解されているが、単位は資料内で未確認）、sequence number 32bit、受信最大メッセージ 1 GiB、送信スレッド5。
+その他のZenohリンク設定【設定値】: lease 60000 ms、keep_alive 6（10秒ごとに KeepAlive。上流既定の 2＝30秒ごとでは UDP クラスレーンで1回失うだけで lease が切れ、WAN トランスポート全体の再構築と宣言の不整合を招いたため）、batch_size 1024、batching無効、drop時の待ち `wait_before_drop` 1000 / フラグメント 50000、block時の切断待ち `wait_before_close` 5000000（Zenoh 1.xではマイクロ秒単位と理解されているが、単位は資料内で未確認）、sequence number 32bit、受信最大メッセージ 1 GiB、送信スレッド5。
 
 ### 4.4 アクセス制御（不要な通信の遮断）
 
@@ -223,7 +223,7 @@ Zenoh 1.10.1 にプライベートパッチ（guard v25）を当てた SDK を�
 - MPTCPのエンドポイントID範囲: 232〜239【設定値】。
 - MPTCPはバイトストリームなので常に信頼性あり。Best EffortクラスをMPTCPにすることは検証で拒否される。
 
-### 5.4 OMR Server の主な設定値（管制PC, `sudo ./multipath omr-server` が生成）【設定値】
+### 5.4 OMR Server の主な設定値（管制PC, `sudo ./multipath omr` が生成）【設定値】
 
 - MQVPNサーバ: Listen 0.0.0.0:57005、MTU 1350、MaxClients 4、Scheduler wlb、CC bbr2、AllowClientScheduler true、DscpPriority true（内側DSCPに基づく優先処理）、UdpGso false、ManageRoutes false、KillSwitch false、制御API 127.0.0.1:9091、Reorder 500 ms / 8192。
 - MQVPN内部アドレス: サブネット 10.248.60.128/29（自分 .129、相手 .130）、TUN名 mpq47ffd850（ピアIDから決定的に導出）。
@@ -282,7 +282,7 @@ Zenoh 1.10.1 にプライベートパッチ（guard v25）を当てた SDK を�
 ```
 <リポジトリ>/config/node.json5（利用者が書く唯一のファイル, .gitignoreでgit管理外）
   ├─ Router起動時 → /run/user/<UID>/rmw_multipath/current/{router.json5, session.json5, native.json, omr.json, manifest.json}
-  ├─ sudo ./multipath omr-server（管制PC）→ /etc/multipath/*.json, mqvpn-server.conf, ss-server-config.json, /etc/rmw-multipath/omr-delegation.json
+  ├─ sudo ./multipath omr（管制PC。各ロボットの omr-router もSSHで実行）→ /etc/multipath/*.json, mqvpn-server.conf, ss-server-config.json, /etc/rmw-multipath/omr-delegation.json
   └─ sudo ./multipath enroll（両PC）→ /etc/rmw-multipath/<node>-<peer>/backend.json, /etc/rmw-multipath/omr-agent.json
 ```
 

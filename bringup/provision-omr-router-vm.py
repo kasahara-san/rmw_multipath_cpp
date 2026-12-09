@@ -15,6 +15,8 @@ import pwd
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 
 
 NAME = re.compile(r"[a-z][a-z0-9_.@-]{0,62}\Z")
@@ -26,8 +28,10 @@ def load(path):
     required = {"unit", "user", "base_image", "base_sha256", "state_directory",
                 "bridge", "tap", "host_address", "guest_address", "lan_mac",
                 "memory_mb", "cpus"}
-    if not isinstance(value, dict) or set(value) != required:
+    if not isinstance(value, dict) or not required <= set(value) or set(value) - required - {"seed"}:
         raise ValueError("invalid OMR Router VM profile")
+    if "seed" in value and not Path(value["seed"]).is_absolute():
+        raise ValueError("the first-boot seed must be an absolute directory")
     if not NAME.fullmatch(value["unit"]) or not value["unit"].endswith(".service"):
         raise ValueError("invalid service unit")
     for key in ("bridge", "tap"):
@@ -45,6 +49,46 @@ def load(path):
     if type(value["cpus"]) is not int or not 1 <= value["cpus"] <= 8:
         raise ValueError("invalid CPU count")
     return value
+
+
+def seed_image(image, seed):
+    """Copy SEED (a root-owned tree) into the root file system of IMAGE.
+
+    Runs once, on a new overlay that has never booted, so first-boot scripts
+    in SEED/etc/uci-defaults/ configure the appliance before any service
+    starts.  The stock image is never modified (only the overlay is)."""
+    info = seed.stat()
+    if info.st_uid or info.st_mode & 0o022 or not seed.is_dir():
+        raise PermissionError("the first-boot seed must be a root-owned directory")
+    for program in ("qemu-nbd", "mount", "umount"):
+        if not shutil.which(program): raise RuntimeError("missing required program: " + program)
+    subprocess.run(["modprobe", "nbd", "max_part=8"], check=True)
+    device = next((d for d in sorted(Path("/sys/block").glob("nbd*"))
+                   if (d / "size").read_text().strip() == "0" and not (d / "pid").exists()), None)
+    if device is None: raise RuntimeError("no free network block device for the first-boot seed")
+    node = "/dev/" + device.name
+    mountpoint = Path(tempfile.mkdtemp(prefix="rmw-omr-seed-"))
+    subprocess.run(["qemu-nbd", "--connect", node, "--format", "qcow2", str(image)], check=True)
+    try:
+        partition = node + "p2"   # OpenWrt combined image: p1 boot, p2 root
+        for _ in range(50):
+            if Path(partition).exists(): break
+            time.sleep(0.1)
+        subprocess.run(["mount", "-t", "ext4", partition, str(mountpoint)], check=True)
+        try:
+            for source in sorted(seed.rglob("*")):
+                target = mountpoint / source.relative_to(seed)
+                if source.is_dir():
+                    target.mkdir(exist_ok=True)
+                elif source.is_file() and not source.is_symlink():
+                    shutil.copyfile(source, target)
+                    target.chmod(source.stat().st_mode & 0o777)
+                    os.chown(target, 0, 0)
+        finally:
+            subprocess.run(["umount", str(mountpoint)], check=True)
+    finally:
+        subprocess.run(["qemu-nbd", "--disconnect", node], check=True, stdout=subprocess.DEVNULL)
+        mountpoint.rmdir()
 
 
 def main():
@@ -76,8 +120,13 @@ def main():
     # cannot modify it; unrelated local users retain no access.
     os.chown(base, 0, user.pw_gid); base.chmod(0o440)
     if not runtime.exists():
+        pending = state / "router.qcow2.pending"
+        pending.unlink(missing_ok=True)
         subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "qcow2",
-                        "-b", str(base), str(runtime)], check=True)
+                        "-b", str(base), str(pending)], check=True)
+        if "seed" in profile:
+            seed_image(pending, Path(profile["seed"]))
+        pending.replace(runtime)
     for path in (state, runtime): os.chown(path, user.pw_uid, user.pw_gid)
     console.touch(exist_ok=True); os.chown(console, user.pw_uid, user.pw_gid)
     owner.write_text(json.dumps(profile, indent=2) + "\n"); owner.chmod(0o600)

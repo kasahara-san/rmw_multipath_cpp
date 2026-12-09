@@ -58,8 +58,25 @@ else
     [ -z "$(ip -N -4 route show table "$table" 2>/dev/null)" ] || exit 3
     printf '%s\n' "$owner" > "$directory/owner"
 fi
-existing=$(ip -4 rule show priority "$priority" | awk '{$1="";sub(/^[ \t]+/,"");$1=$1;print}')
-[ -z "$existing" ] || [ "$existing" = "from all fwmark $mark lookup $table" ] || exit 3
+# Two rules share our priority: the marked flows, and the reverse-path check
+# of their replies.  OpenMPTCProuter sets rp_filter=2; a reply from $target
+# arrives unmarked on the tunnel, and without a route back the kernel drops it
+# (the reverse lookup of a forwarded packet is made as from its output
+# interface, $input).
+marked="from all fwmark $mark lookup $table"
+reverse="from all to $target iif $input lookup $table"
+existing=; has_reverse=
+rules=$(ip -4 rule show priority "$priority" | awk '{$1="";sub(/^[ \t]+/,"");$1=$1;print}')
+while IFS= read -r line; do
+    case "$line" in
+        '') ;;
+        "$marked") existing=1 ;;
+        "$reverse") has_reverse=1 ;;
+        *) exit 3 ;;
+    esac
+done <<RULES
+$rules
+RULES
 # Never flush another manager's table, even when its route uses our protocol ID.
 routes=$(ip -N -4 route show table "$table" 2>/dev/null || true)
 foreign=$(printf '%s\n' "$routes" | awk -v d="$tun" 'NF && !((($1=="unreachable" || $1=="7") && $2=="default" && /proto 187/ && /metric 32760/) || ($1=="default" && $2=="dev" && $3==d && /proto 187/)) {print}')
@@ -78,6 +95,7 @@ if [ "$count" -eq 0 ]; then
         iptables -t nat -D PREROUTING -d "$target/32" -m mark --mark "$mark" -m comment --comment "$nat_label" -j ACCEPT
     fi
     [ -z "$existing" ] || ip -4 rule del priority "$priority" fwmark "$mark" table "$table"
+    [ -z "$has_reverse" ] || ip -4 rule del priority "$priority" to "$target" iif "$input" table "$table"
     [ -z "$routes" ] || ip -4 route flush table "$table" proto 187
     rm -f "$directory/signature"
     printf '{"ok":true,"state":"RELEASED","ports":0}\n'
@@ -99,6 +117,7 @@ else
     ip -4 route del default table "$table" dev "$tun" proto 187 2>/dev/null || true
 fi
 [ -n "$existing" ] || ip -4 rule add priority "$priority" fwmark "$mark" table "$table"
+[ -n "$has_reverse" ] || ip -4 rule add priority "$priority" to "$target" iif "$input" table "$table"
 signature="$ports $index $address"
 if [ "$(cat "$directory/signature" 2>/dev/null || true)" != "$signature" ] ||
         ! nft list table ip multipath_application >/dev/null 2>&1 ||

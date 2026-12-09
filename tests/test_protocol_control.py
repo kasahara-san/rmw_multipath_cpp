@@ -91,10 +91,11 @@ def test_server_authorization_revision_and_restart_failure(tmp_path, monkeypatch
     worker = pc.ServerProtocols.__new__(pc.ServerProtocols)
     worker.settings = dict(writers=['approved-writer']); worker.lock = threading.RLock()
     worker.journal = tmp_path/'server-transaction.json'; worker.error = None
+    worker.instances = {'approved-writer': dict(journal=worker.journal)}
     selected = copy.deepcopy(BASE); restarted = []
-    worker.capabilities = lambda: caps(selected)
-    worker._install = lambda value: (selected.clear(), selected.update(copy.deepcopy(value)))
-    def units(protocols):
+    worker.capabilities = lambda writer=None: caps(selected)
+    worker._install = lambda value, writer=None: (selected.clear(), selected.update(copy.deepcopy(value)))
+    def units(protocols, writer=None):
         restarted.extend(protocols)
         if selected == WANTED:
             raise RuntimeError('transport restart failed')
@@ -138,3 +139,21 @@ def test_effective_server_config_enables_bounded_datagram_reorder(tmp_path, monk
     assert '[Reorder]\nEnabled = true\nMaxWaitMs = 500\nCapPackets = 8192\n' in text
     assert text.endswith('CapPackets = 8192\n')
     assert output.stat().st_mode & 0o777 == 0o600
+
+
+def test_router_follows_the_mptcp_setting_shared_by_every_robot(tmp_path, monkeypatch):
+    worker, values, calls, _ = client(tmp_path, monkeypatch)
+    # A fresh OMR image starts on its own MPTCP congestion control.
+    values['local']['mptcp']['congestion_control'] = 'reno'
+    original = worker.remote
+    def remote(op, val=None):
+        result = original(op, val)
+        result['mptcp']['shared_by_all_robots'] = True
+        return result
+    worker.remote = remote
+    mpquic = dict(mpquic=dict(scheduler='wlb'))
+    assert worker.apply(mpquic)['changed'] is True
+    assert values['local']['mptcp'] == BASE['mptcp'] == values['remote']['mptcp']
+    assert values['local']['mpquic']['scheduler'] == values['remote']['mpquic']['scheduler'] == 'wlb'
+    with pytest.raises(ValueError, match='shared by every robot'):
+        worker.validate(dict(mptcp=dict(congestion_control='reno')))

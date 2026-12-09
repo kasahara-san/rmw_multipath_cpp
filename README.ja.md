@@ -76,7 +76,7 @@ flowchart TB
   CFG["config/node.json5<br/>利用者が書く唯一の設定"]
   CFG -->|"Router起動時に生成"| ZR["Zenoh Router の設定<br/>許可ルール・優先度・クラスのポート"]
   CFG -->|"Router起動時に生成"| RS["RMW の設定<br/>ドメイン対応・Routerへの接続"]
-  CFG -->|"sudo ./multipath enroll"| ROOT["root の設定<br/>/etc/rmw-multipath"]
+  CFG -->|"sudo ./multipath omr"| ROOT["root の設定<br/>/etc/rmw-multipath"]
   ZR -->|"クラス・ポート・DSCP・方式"| AG["OMRエージェント（root）"]
   ROOT --> NM["ネットワーク管理サービス（root）<br/>NIC検出 → アドレス付与 → ピア認証 → 経路登録"]
   AG --> OMR["OMR / MQVPN / Shadowsocks"]
@@ -95,60 +95,80 @@ flowchart TB
 
 ## 起動手順
 
-rmw_zenoh と同じ使い方です。1台だけなら設定ファイルは不要です。2台をOpenMPTCProuter（OMR）経由でつなぐ場合は、①〜⑤を上から順に実行します。
+rmw_zenoh と同じ使い方です。1台だけなら設定ファイルは不要です。PCどうしをOpenMPTCProuter（OMR）経由でつなぐ場合は、①〜⑤を上から順に実行します。利用者が編集するのは `config/node.json5` だけです。OMR本体、証明書、鍵、パスワードは `sudo ./multipath omr` が作ります。
 
 | 役割 | このリポジトリでの呼び名 | OMR上の役割 |
 |---|---|---|
-| 管制側のPC | 管制PC（`node.role: server`） | OMR Server（nspawnコンテナ） |
-| ロボット側のPC | ロボットPC（`node.role: router`） | OMR Router（QEMU上のOMR VM） |
+| 管制側のPC | 管制PC（`node.role: server`） | OMR Server（nspawnコンテナ。ロボットごとにMQVPNサーバ） |
+| ロボット側のPC | ロボットPC（`node.role: router`） | OMR Router（公式のOpenMPTCProuterイメージをQEMUのVMで動かす） |
 
-**① 事前準備（両方のPC、初回のみ）**
+**① 事前準備（初回のみ）**
 
 ```bash
-sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf
+# すべてのPC
+sudo apt install ros-humble-zenoh-cpp-vendor python3-colcon-common-extensions python3-json5 patchelf \
+  build-essential cmake git libevent-dev
+# 管制PC：OMR Serverのコンテナ用
+sudo apt install debootstrap systemd-container
+# ロボットPC：OMR RouterのVM用と、管制PCから構築するためのSSH
+sudo apt install qemu-system-x86 qemu-utils netcat-openbsd avahi-autoipd openssh-server
 ```
 
-初回のビルドでは、rmw_zenoh、Zenoh、Rustツールチェーンを `.deps/` にダウンロードします（インターネット接続と約6 GBの空き容量が必要）。
+- 初回のビルドでは、rmw_zenoh・Zenoh・Rustツールチェーンを `.deps/` に取得します（インターネット接続と約6GBの空きが必要）。初回の `omr` では、公式のOpenMPTCProuterイメージ（固定したSHA-256で検証）と、サーバ用コンテナのDebianも取得します。
+- データ用の回線ごとにNICを1つ用意し、`ipv4.never-default yes` にします。アドレスはIPv4 Link-Localで自動で付きます。詳しくは「[データ用回線の準備](#データ用回線の準備)」を見てください。
+- 各PCに管理用のNIC（SSH・インターネット用）を1つ残します。管制PCから、そのNIC経由で各ロボットPCのROSユーザに `ssh` できる必要があります。パスワード認証でも構いません（ロボットごとに1回だけ聞かれます）。ロボットPCのROSユーザには `sudo` 権限が必要です。
+- リポジトリは全PCで同じパスに置きます。違う場合は、ペアリング後に `peers[].ssh.repository` を確認します。
 
-データ用の回線（NIC）を用意し、IPアドレスを付けて `ipv4.never-default yes` にしておきます。手順は[データ用回線の準備](#データ用回線の準備)を参照してください。
-
-**② ビルドとペアリング（両方のPC、一般ユーザで実行）**
+**② ビルドとペアリング（すべてのPC、ROSを使うユーザで）**
 
 ```bash
-./multipath setup            # ビルド、config/node.json5 の生成、Routerの常駐化
-./multipath pair code        # このPCのペアリングコードを表示する
-./multipath pair add CODE    # 相手PCのコードを貼り付ける（どちらが先でもよい）
+./multipath setup            # ビルド、config/node.json5 の作成、Routerサービスの起動、端末の設定
+./multipath pair code        # このPCのペアリング用コードを表示
+./multipath pair add CODE    # 相手のPCのコードを貼る（順番はどちらが先でもよい）
 ```
 
-通信クラスと許可ルールを使う場合は、ここで両方のPCの `node.json5` に同じ `communication` を書き、`./multipath validate` で確認します（[パラメータ](#パラメータ)を参照）。
+管制PCでは各ロボットのコードを、各ロボットでは管制PCのコードを `pair add` します。ロボットが複数台なら、先に管制PCで `./multipath setup --role server` を実行します（「[建設機械を複数台つなぐ](#建設機械を複数台つなぐ)」を参照）。
 
-**③ OMR Serverの構築（管制PC）**
+`setup` は `~/.bashrc` の末尾に管理用のブロックを1つ書きます。以後は新しく開いた端末がそのまま rmw_multipath_cpp と `node.json5` の `ros_domain_id` を使います（開いている端末では `source ~/.bashrc`）。
+
+- 自分のワークスペース（ros_tcp_endpoint など）も読み込むには `--overlay` を付けます: `./multipath setup --overlay ~/ros2_ws`
+- それより前に書かれた `RMW_IMPLEMENTATION=rmw_zenoh_cpp`、`ZENOH_CONFIG_OVERRIDE`、別の `ROS_DOMAIN_ID` などは、末尾のブロックが上書きします（該当行は表示されます）。
+- 書き直すときは `./multipath shell [--overlay WS]...`、取り除くときは `./multipath shell --remove` です。元のファイルは `~/.bashrc.before-multipath-<時刻>` に残ります。
+- `~/.bashrc` を変えたくない場合は `--no-shell` を付け、端末ごとに `source bringup/activate-rmw.sh` を実行します。
+
+通信クラスや許可ルールを使う場合は、ここで全PCの `node.json5` に同じ `communication` を書き、`./multipath validate` で確認します（「[パラメータ](#パラメータ)」を参照）。
+
+**③ OMRの構築（管制PCだけ、1回）**
 
 ```bash
-sudo ./multipath omr-server --peer-id <ロボットPCのPeerID>
-sudo ./multipath enroll
+sudo ./multipath omr
 ```
 
-- PeerIDは、ロボットPCの `/var/lib/rmw-multipath-v3-pki/router/identity.json` にあります。
-- `omr-server` は何度実行しても安全です。動いているトンネルは止めません。
-- `node.json5` を変更したら、もう一度実行します。
+この1コマンドで、管制PCを構築したあと、`peers` にある各ロボットをSSH経由で構築します。
 
-**④ OMR Routerの登録（ロボットPC）**
+| 場所 | `omr` がすること |
+|---|---|
+| 管制PC | MQVPNのランタイムのビルド、CA・証明書・MQVPNのPSK・Shadowsocksのパスワードの生成（`/etc/rmw-multipath/credentials/`）、OMR Serverコンテナとロボットごとのmqvpnサーバ、認証付きの相手探索、ROSネットワークサービスの登録 |
+| 各ロボットPC | 証明書と鍵をSSHで受け取り、公式イメージからOMR RouterのVMを作り、データ用NICをつなぎ、VM内でMQVPNクライアントとMPTCPプロキシを起動し、ROSネットワークサービスを登録する（`sudo ./multipath omr-router` を自動で実行） |
+
+- 初回は15分ほどかかります（MQVPNのビルド、イメージの取得、VMの起動）。ロボットごとにSSHとsudoのパスワードを聞かれることがあります。
+- 最後にJSONの要約が出ます。すべてのロボットが `"ready": true` になっていれば完了です。失敗したロボットがあっても他のロボットの構築は続きます。表示された問題を直して再実行します。
+- 何度実行しても安全です。同じ設定で動いているものはそのままにします。**`node.json5` を変えたとき（回線、クラス、ロボットの増減）や `git pull` の後は再実行します**（ソースが変わっていれば `install/` を作り直します。`./multipath setup` も同じです）。
+- SSHで届かないロボットの分は、管制PCの `~/rmw-multipath-bundles/<ロボット>.tar` に登録ファイルが残ります。これをロボットの `~/.cache/rmw_multipath/omr-bundle.tar`（モード0600）にコピーし、そこで `sudo ./multipath omr-router` を実行します。
+
+**④ 確認**
 
 ```bash
-sudo ./multipath enroll
+./multipath status           # すべてのPC：Routerと回線の状態
+./multipath verify           # 管制PC：機能と負荷の試験（ロボットPCはSSHで操作）
 ```
 
-OMR Router本体（OMR VM、NICの割り当て、VM内のMQVPNクライアント）は、まだ1コマンドで構築できません。`bringup/` の `install-addresses.py`、`provision-omr-router-vm.py`、`install-omr-links.py`、`install-omr-router-runtime.py`、`install-peer-network.py` を順に使って構築します。
-
-**⑤ 確認と利用**
+**⑤ 使う**
 
 ```bash
-./multipath status           # 両方のPC: Routerと回線の状態
-./multipath verify           # 管制PC: 2台をまたぐ機能試験と負荷試験（ロボットPCはSSHで自動操作）
-
-export RMW_IMPLEMENTATION=rmw_multipath_cpp
-ros2 run demo_nodes_cpp talker   # 既存のROS 2ノードをそのまま起動する
+# 新しい端末で、既存のROS 2ノードやコマンドをそのまま
+ros2 run demo_nodes_cpp talker
+ros2 topic echo /chatter
 ```
 
 Routerはログイン時に自動で起動します。再起動は `systemctl --user restart rmw-multipath-router` です。
@@ -157,24 +177,40 @@ Routerはログイン時に自動で起動します。再起動は `systemctl --
 
 ROSの通信を流す回線（有線、Wi-Fi、Rajantなど）は、PCから見るとそれぞれ1つのNICです。回線の数だけNICが必要です。SSHやインターネットに使っている回線（`omr.management_interfaces`）は、データ用には使えません。NICが足りなければ、USB-Ethernetアダプタなどで足します。
 
+### アドレス：IPv4 Link-Local が自動で付く
+
+データ用のNICには、両方のPCで IPv4 Link-Local（RFC 3927、`169.254.x.x`）のアドレスが自動で付きます。付けるのは root の常駐サービスです。管制PCではホストの `multipath-addresses` とOMR Serverコンテナ内のIPVLAN、ロボットPCではOMR VM内のNICが担当します。アドレスの選択と衝突の検出は Avahi（`avahi-autoipd`）が行います。どちらも `sudo ./multipath omr` が導入します。
+
+OMRのデータ経路（MPTCP・MPQUIC）は、このLink-Localアドレスで張ります。そのため、**回線にDHCPサーバがなくても、IPを手で付けなくても通信できます。** PC同士の直結の有線やRajantでも同じです。Link-Localのアドレスが両方のPCで重なっても、回線ごとに別の経路表を使うので区別できます。
+
+DHCPや固定IPのアドレスがあっても、Link-Localのアドレスはそれと並んで付きます。DHCPや固定IPは、次の場合にだけ使います。
+
+- `omr.discovery: static` で、`peers[].addresses` に相手のIPを書く場合。Link-Localのアドレスは起動ごとに変わることがあるので、ここには書けません。
+- 回線ごとに `ping` で疎通を確かめたいなど、決まったアドレスがあると便利な場合。
+
 ### NICごとに必要なこと
 
-どの回線でも、次の2つが必要です。
+1. **そのNICを `omr.interfaces` に書くこと**（両方のPC）。Link-Localが付くのは、ここに書いたEthernet系のNIC（有線、USB-Ethernet、Wi-Fi）だけです。
+2. **そのNICにデフォルトルートがないこと（`ipv4.never-default yes`）。** デフォルトルートを持つNICは管理用（SSH・インターネット）とみなされ、Link-Localも付かず、ROSの通信にも使われません。DHCPはふつうIPと一緒にデフォルトルートも配るので、DHCPの回線ではこの設定が必要です。
 
-1. **NICにIPアドレスが付いていること。**
-2. **そのNICにデフォルトルートがないこと（`ipv4.never-default yes`）。** デフォルトルートを持つNICは管理用（SSH・インターネット）とみなされ、ROSの通信には使われません。DHCPはふつうIPと一緒にデフォルトルートも配るので、DHCPの回線でもこの設定は必要です。
+| 回線の種類 | Link-Local | DHCP・固定IP | `never-default yes` |
+|---|---|---|---|
+| DHCPサーバのあるネットワーク（ルータ配下のWi-Fi・有線） | 自動 | DHCPで自動で付く | 必要 |
+| PC同士の直結の有線 | 自動 | 不要（付けてもよい） | DHCPの付かない回線にデフォルトルートは来ないが、念のため設定する |
+| Rajantなどのメッシュ無線 | 自動 | 不要（機器にDHCPがあれば付く） | DHCPがあれば必要 |
 
-| 回線の種類 | IPアドレス | `never-default yes` |
-|---|---|---|
-| DHCPサーバのあるネットワーク（ルータ配下のWi-Fi・有線） | 自動で付く。固定IPにもできる | 必要 |
-| PC同士の直結の有線 | 手で付ける（推奨） | 必要 |
-| Rajantなどのメッシュ無線 | 機器の設定による。DHCPがなければ手で付ける | 必要 |
+DHCPのあるWi-Fiなどでは、既存のプロファイルにデフォルトルートを持たせない設定を加えます:
 
-PC同士の直結のようにDHCPサーバがない回線でも、ロボットPCのアドレス付与サービスは、DHCPで取れなければ IPv4 Link-Local（169.254.x.x）を自動で付けます。ただしアドレスを予測しにくく、問題の切り分けが難しくなるため、固定IPを推奨します。DHCPで配られたIPは変わることがあるため、`omr.discovery: static` で `peers[].addresses` にIPを書く場合も、固定IPにしておきます。
+```bash
+sudo nmcli connection modify "<プロファイル名>" ipv4.never-default yes
+sudo nmcli connection up "<プロファイル名>"
+```
 
-### 固定IPを付ける（nmcli）
+NICを挿すと、NetworkManagerがDHCPのプロファイル（「有線接続 1」「Profile 1」など）を自動で作ることがあります。DHCPサーバのない回線では、このプロファイルはアドレスを得られずに終わるだけで、Link-Localの動作は妨げません。DHCPサーバのある回線では、デフォルトルートが付かないように上の設定を加えるか、`sudo nmcli connection delete "<名前>"` で削除します。
 
-回線ごとにサブネットを分けると、問題の切り分けが楽になります。例:
+### 固定IPを付ける（任意）
+
+`omr.discovery: static` を使う場合や、決まったアドレスで疎通を確かめたい場合だけ、固定IPを足します。回線ごとにサブネットを分けると、問題の切り分けが楽になります。例:
 
 | 回線 | 管制PC | ロボットPC |
 |---|---|---|
@@ -192,30 +228,64 @@ sudo nmcli connection add type ethernet ifname <NIC名> con-name multipath-wired
 sudo nmcli connection up multipath-wired1
 ```
 
-Wi-Fiなどで、DHCPのIPをそのまま使う場合は、既存のプロファイルにデフォルトルートを持たせない設定だけを加えます:
-
-```bash
-sudo nmcli connection modify "<プロファイル名>" ipv4.never-default yes
-sudo nmcli connection up "<プロファイル名>"
-```
-
-NICを挿すと、NetworkManagerがDHCPのプロファイル（「有線接続 1」「Profile 1」など）を自動で作ることがあります。このプロファイルが有効になると、固定IPやデフォルトルートなしの設定が外れます。`nmcli connection show` で探し、`sudo nmcli connection delete "<名前>"` で削除します。
-
 ### 確認
 
 ```bash
-ip -br addr              # 各NICにIPが付いているか
+ip -br addr              # データ用の各NICに 169.254.x.x が付いているか
 ip route                 # default の行に、データ用のNICが出てこないこと
-ping 192.168.70.10       # 回線ごとに、相手PCに届くか
+cat /run/multipath-addresses/status.json   # 管制PC: NICごとのアドレスとエラー
+./multipath status       # 回線とトンネルの状態
 ```
+
+回線ごとの疎通は、相手PCのそのNICのLink-Localアドレス（相手PCで `ip -br addr` を実行して確認する）へ、NICを指定して `ping` します: `ping -I <自分のNIC名> 169.254.x.x`。固定IPを付けた場合は、そのアドレスへの `ping` でも確かめられます。
 
 ### node.json5 への反映
 
 - `omr.interfaces`：データ用のNIC名をすべて書きます（両方のPC）。
-- `peers[].addresses`：**相手PCの**IPを書きます。`omr.discovery` が既定の `multicast` なら省略できます。`static` のときは必須です。
+- `peers[].addresses`：**相手PCの**DHCP・固定IPを書きます。`omr.discovery` が既定の `multicast` なら省略できます。`static` のときは必須で、Link-Localのアドレスは書けません。
 - `application_address`：OMRトンネル内のアドレスです。回線を変えても書き換えません。
 
-回線を変えたら、管制PCで `sudo ./multipath omr-server ...` を、両方のPCで `sudo ./multipath enroll` を再実行します。ロボットPCでは、`/etc/multipath/addressing.json` と `/etc/multipath/omr-links.json` のNIC一覧も手で直します（まだ1コマンドで更新できません）。
+回線を変えたら、管制PCで `sudo ./multipath omr` を再実行します。ロボットのNIC一覧も含め、全PCの生成物を `node.json5` から作り直します。
+
+## 建設機械を複数台つなぐ
+
+管制PC 1台に、建設機械（ロボットPC）を複数台つなげます。想定している構成は、管制PCと各建設機械が、Rajantメッシュ・Wi-Fiのアクセスポイント・スイッチなどの**共有ネットワーク**でつながる形です。管制PCの1つのNICの先に、複数台の建設機械がいて構いません。台数が増えても、管制PCのNICを増やす必要はありません。
+
+### 仕組み
+
+| 部分 | 1台のとき | 複数台のとき |
+|---|---|---|
+| MQVPNサーバ（MPQUIC） | 1つ（`multipath-mqvpn-auto-server`） | **建設機械ごとに1つ**（`multipath-mqvpn-auto-server-<ロボットのnode.id>`）。UDPポート・トンネル内サブネット・TUNは、管制PCと建設機械の組から計算で決まり、建設機械側も同じ値を計算するので、建設機械側の設定は1台のときと同じ |
+| 回線の選択（スケジューラ） | 1つ | 建設機械ごとのMQVPNサーバが、その建設機械につながる回線だけを対象に、それぞれ独立に振り分ける |
+| 回線の受け入れ | 1台分 | 1つのNICにつき、建設機械ごとに1本まで経路を受け入れる。同じNICを複数台で共有できる |
+| Shadowsocks（MPTCP） | 1つ | 全台で共有（同じポートに各台がMPTCP接続を張る） |
+| MPQUICのスケジューラ・輻輳制御 | 建設機械から変更できる | 建設機械ごとに、自分のMQVPNサーバの分だけ変更できる |
+| MPTCPのスケジューラ・輻輳制御 | 建設機械から変更できる | 全台で共有のため、**管制PCの `omr.transports.mptcp` で決まる**。建設機械からは同じ値の要求だけが通り、違う値は拒否される。全PCで同じ値にそろえる |
+| `application_address` | 管制PC 10.249.0.1、建設機械 10.200.0.1 | 同じ（全台が10.200.0.1のままでよい。管制PCは受け付けたソケットで返信し、建設機械のこのアドレスへの経路は使わない） |
+
+管制PC側の回線（たとえばRajantのNIC）を複数台で共有するとき、台数の間の帯域配分は各MQVPNサーバが連携して決めるわけではありません。各トンネルの輻輳制御（既定はBBRv2）に任せます。
+
+### 手順
+
+1. 管制PCの役割を固定します。複数台とペアリングすると、PC名の順序で役割が自動に決まると困るためです。
+
+   ```bash
+   ./multipath setup --role server      # 管制PC
+   ```
+
+2. 管制PCで、建設機械ごとに `./multipath pair add <その建設機械のコード>` を実行します。`node.json5` の `peers` に台数分が並びます。各建設機械では、管制PCのコードを `pair add` します（建設機械側の `peers` は管制PCの1件だけ）。
+3. 管制PCの `communication` は、全台に共通の内容にし、建設機械ごとの方向は `rules` の `from` / `to` で書き分けます。各建設機械には、自分に関係するルールを含む同じ `communication` を書きます。
+4. 管制PCで `sudo ./multipath omr` を実行します。`peers` にある建設機械をすべて構築します。
+
+建設機械を追加・削除したら、`peers` を直す（または `pair add` する）かして、`sudo ./multipath omr` を再実行します。1台構成から複数台構成に移ると、1台用のMQVPNサーバは止まり、建設機械ごとのサーバに置き換わります（その建設機械のトンネルが一度張り直されます）。
+
+### 制限
+
+- 1台の管制PCにつなげる建設機械は32台までです。MQVPNサーバ1つあたりの経路は8本までです。
+- 経路のLink-Localアドレスが2台の建設機械で偶然重なると、その経路は受け入れません（同じネットワーク上ではAvahiが重複を防ぎます）。
+- LTE・5Gなどの携帯網は、L2でつながらずキャリアのNATを越えるため、共有ネットワークとは扱いが違います。建設機械側のルーティングされた経路（`routed_dhcp`）と管制PC側の受け口（`routed_ingress`）の部品はありますが、`omr` はまだ自動で設定しません。管制室側に、建設機械から到達できるアドレス（固定IPなど）も必要です。
+- `./multipath verify` は、今のところ管制PCと建設機械1台の組を検証します。
+- 複数台の実機検証は、建設機械2台と有線のL2スイッチで行いました。
 
 ## パラメータ
 
@@ -227,8 +297,8 @@ ping 192.168.70.10       # 回線ごとに、相手PCに届くか
 |---|---|---|
 | 利用者の設定 | `config/node.json5`（リポジトリ内） | `setup` / `pair` で生成し、必要な部分だけ手で編集する |
 | 全項目の見本 | [examples/reference.json5](examples/reference.json5) | — |
-| root用の生成物 | `/etc/multipath/*.json`、`/etc/rmw-multipath/` | `omr-server` / `enroll` が生成する |
-| 秘密情報 | `/etc/rmw-multipath/credentials/`（MQVPNのPSKとTLS、Shadowsocks）、`/var/lib/multipath/pki`（CA） | 管理者が一度だけ用意する。gitには入れない |
+| root用の生成物 | `/etc/multipath/*.json`、`/etc/rmw-multipath/` | `sudo ./multipath omr` が生成する |
+| 秘密情報 | `/etc/rmw-multipath/credentials/`（MQVPNのPSKとTLS、Shadowsocks）、`/var/lib/multipath/pki`（CA） | 管制PCで `omr` が生成し、各ロボットへSSHで配る。gitには入れず、画面にも出さない |
 
 設定ファイルは、`RMW_MULTIPATH_CONFIG_FILE` → `<リポジトリ>/config/node.json5` → `~/.config/rmw_multipath/node.json5`（旧配置） → `/etc/rmw-multipath/node.json5` の順に探し、最初に見つかったものを使います。リポジトリの場所はビルド時に埋め込まれ、`RMW_MULTIPATH_REPOSITORY` で上書きできます。
 
@@ -249,6 +319,7 @@ ping 192.168.70.10       # 回線ごとに、相手PCに届くか
 | `addresses` | IPアドレスの配列 | 相手を探す候補のアドレス（`omr.discovery: static` のときは必須） |
 | `transports` | `mpquic` / `mptcp` の部分集合（既定: 両方） | この相手との通信に使えるトランスポート |
 | `application_address` | IPv4アドレス | OMRトンネル内での相手のアドレス。`omr.application_address` と同時に指定する |
+| `ssh` | `{user, host, repository}` | 管制PCだけ：`omr` がこのロボットに入る方法（ロボットのユーザ名、管理用アドレス、そこでのリポジトリのパス）。ロボットのペアリング用コードから入る。別の経路で入る場合は書き換える |
 
 ### omr：回線とトランスポート
 
@@ -318,11 +389,11 @@ communication: {
 | `zenoh` | `queries_default_timeout_ms`（既定: 600000）、`shared_memory`（既定: false） | Zenohのクエリのタイムアウトと、共有メモリの使用 |
 | `monitoring` | `enabled`（既定: true）、`interval_seconds`（既定: 2） | 回線とVPNの状態を観測する周期 |
 
-設定を変えたら `./multipath validate` で確認し、Routerを再起動します。回線やOMRに関わる項目（`omr`、クラスの追加・削除）を変えた場合は、管制PCで `sudo ./multipath omr-server ...` を、両方のPCで `sudo ./multipath enroll` を再実行します。
+設定を変えたら `./multipath validate` で確認し、Routerを再起動します。回線やOMRに関わる項目（`omr`、クラスの追加・削除）を変えた場合は、管制PCで `sudo ./multipath omr` を再実行します。
 
 ## rootでの手動登録
 
-`multipath enroll` は次の手順を自動化したものです。独自の構成では、これらを個別に使うこともできます:
+`sudo ./multipath omr` は各PCで `sudo ./multipath enroll` を実行します。`enroll` だけを実行すると、そのPCのROSネットワークサービスを、`node.json5` と `omr` が書いた委任設定から登録し直します。`enroll` は次の手順を自動化したものです。独自の構成では、これらを個別に使うこともできます:
 
 ```bash
 python3 bringup/render-root-v3.py \

@@ -68,3 +68,19 @@ EOF
 chmod 0644 "$unit"
 systemctl daemon-reload
 systemctl enable --now "multipath-backend-$instance.service"
+# A running helper keeps the code it started with.  Record what each one
+# runs and restart it whenever the package or its own profile differs
+# (this also covers helpers started by an older release without a record).
+stamps=/var/lib/rmw-multipath-install
+install -d -o root -g root -m 0700 "$stamps"
+code=$(find /usr/local/lib/multipath-manager -type f -not -path '*/__pycache__/*' -print0 |
+       sort -z | xargs -0r sha256sum | sha256sum)
+for service in $(systemctl list-units --plain --no-legend --state=active 'multipath-backend-*.service' | awk '{print $1}'); do
+  name=${service#multipath-backend-}; name=${name%.service}
+  current=$( { echo "$code"; cat "/etc/rmw-multipath/$name/backend.json" "/etc/systemd/system/$service"; } | sha256sum)
+  stamp="$stamps/backend-$name.code"
+  if [[ ! -f $stamp || $(cat "$stamp") != "$current" ]]; then
+    systemctl restart "$service"
+    echo "$current" > "$stamp"
+  fi
+done

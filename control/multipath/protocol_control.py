@@ -107,9 +107,24 @@ def effective_mqvpn(base, override, destination):
 
 
 class ServerProtocols:
+    """Server side of the authenticated protocol transaction.
+
+    A single robot owns the one MQVPN server and the namespace-wide MPTCP
+    sysctls.  With several robots (``instances``), each robot selects the
+    MPQUIC scheduler/CC of its own MQVPN server only; MPTCP settings are shared
+    by every robot and can then only be changed in the control PC's node file.
+    """
+    LEGACY_UNIT = 'multipath-mqvpn-auto-server.service'
+
     def __init__(self, worker, settings):
-        required = {'writers', 'shared_server_profile', 'shadowsocks_unit', 'override_file'}
-        if worker.profile['role'] != 'server' or not worker.profile.get('mptcp') or not worker.profile.get('vpn_control_port') or not required <= set(settings) or set(settings)-required-{'ports'}:
+        legacy = {'shared_server_profile', 'override_file'}
+        required = {'writers', 'shadowsocks_unit'}
+        multi = 'instances' in settings
+        observed = (worker.profile.get('vpn_control_port') or
+                    worker.profile.get('transport_peers') is not None)
+        if (worker.profile['role'] != 'server' or not worker.profile.get('mptcp') or not observed or
+                not required <= set(settings) or (not multi and not legacy <= set(settings)) or
+                set(settings)-required-legacy-{'ports', 'instances'} or (multi and legacy & set(settings))):
             raise ValueError('invalid server protocol delegation')
         if not isinstance(settings['writers'], list) or not settings['writers'] or not set(
                 settings['writers']) <= worker.discovery.approved:
@@ -117,35 +132,74 @@ class ServerProtocols:
         if not re.fullmatch(r'[A-Za-z0-9_.@-]+\.service', settings['shadowsocks_unit']):
             raise ValueError('invalid delegated transport unit')
         self.worker = worker; self.settings = settings; self.lock = threading.RLock()
-        self.shared = json.loads(root_file(settings['shared_server_profile'], True).read_text())
-        if self.shared.get('protocol_overrides') != settings['override_file']:
-            raise ValueError('server launcher must enroll the same protocol override file')
-        self.override = Path(settings['override_file'])
-        if self.override.parent.resolve() != worker.state.resolve():
-            raise ValueError('protocol overrides must stay inside the peer state directory')
-        if self.override.exists():
-            selection(json.loads(root_file(self.override, True).read_text()))
-        self.journal = worker.state/'protocol-transaction.json'
+        if multi:
+            rows = settings['instances']
+            if not isinstance(rows, dict) or set(rows) != set(settings['writers']):
+                raise ValueError('every protocol writer needs exactly one MQVPN server instance')
+            self.instances = {}
+            for writer, row in rows.items():
+                if not isinstance(row, dict) or set(row) != {'shared_server_profile', 'override_file', 'unit'}:
+                    raise ValueError('invalid per-robot MQVPN protocol delegation')
+                if not re.fullmatch(r'multipath-mqvpn-auto-server-[a-z][a-z0-9_-]{0,63}\.service', row['unit']):
+                    raise ValueError('invalid per-robot MQVPN unit')
+                self.instances[writer] = self._instance(row['shared_server_profile'], row['override_file'],
+                    row['unit'], worker.state/('protocol-transaction-'+row['unit'][:-len('.service')]+'.json'))
+        else:
+            one = self._instance(settings['shared_server_profile'], settings['override_file'],
+                                 self.LEGACY_UNIT, worker.state/'protocol-transaction.json')
+            self.instances = {writer: one for writer in settings['writers']}
+        first = self.instances[sorted(self.instances)[0]]
+        # Kept for single-robot callers that read these attributes directly.
+        self.shared = first['shared']; self.override = first['override']; self.journal = first['journal']
+        if len({id(i) for i in self.instances.values()}) > 1 and len(
+                {str(i['override']) for i in self.instances.values()}) != len(self.instances):
+            raise ValueError('every robot needs its own protocol override file')
         self.error = None
         self.ports = None
         if settings.get('ports'):
+            if multi:
+                raise ValueError('automatic port negotiation is limited to a single robot')
             from .port_control import ServerPorts
             self.ports = ServerPorts(worker, settings['ports'])
-        if self.journal.exists():
-            transaction = json.loads(root_file(self.journal, True).read_text())
-            if transaction.get('status') in ('APPLYING', 'ROLLBACK_FAILED'):
-                try:
-                    wanted = validate_choices(transaction['before'], self.capabilities())
-                    self._install(wanted); self._units(PROTOCOLS)
-                    if self.capabilities()['selected'] != wanted:
-                        raise RuntimeError('recovery readback differs')
-                    transaction['status'] = 'RECOVERED_AFTER_INTERRUPTION'
-                except Exception:
-                    transaction['status'] = 'ROLLBACK_FAILED'
-                    self.error = transaction['status']
-                Links._write(self.journal, transaction, 0o600)
+        for writer in sorted(self.instances):
+            self._recover(writer)
 
-    def capabilities(self):
+    @property
+    def shared_mptcp(self):
+        return len({id(i) for i in self.instances.values()}) > 1
+
+    def _instance(self, profile, override_file, unit, journal):
+        shared = json.loads(root_file(profile, True).read_text())
+        if shared.get('protocol_overrides') != override_file:
+            raise ValueError('server launcher must enroll the same protocol override file')
+        override = Path(override_file)
+        if override.parent.resolve() != self.worker.state.resolve():
+            raise ValueError('protocol overrides must stay inside the peer state directory')
+        if override.exists():
+            selection(json.loads(root_file(override, True).read_text()))
+        return dict(shared=shared, override=override, unit=unit, journal=journal)
+
+    def _recover(self, writer):
+        instance = self.instances[writer]
+        if not instance['journal'].exists():
+            return
+        transaction = json.loads(root_file(instance['journal'], True).read_text())
+        if transaction.get('status') not in ('APPLYING', 'ROLLBACK_FAILED'):
+            return
+        try:
+            wanted = validate_choices(transaction['before'], self.capabilities(writer))
+            changed = list(PROTOCOLS) if not self.shared_mptcp else ['mpquic']
+            self._install(wanted, writer); self._units(changed, writer)
+            if self.capabilities(writer)['selected'] != wanted:
+                raise RuntimeError('recovery readback differs')
+            transaction['status'] = 'RECOVERED_AFTER_INTERRUPTION'
+        except Exception:
+            transaction['status'] = 'ROLLBACK_FAILED'
+            self.error = transaction['status']
+        Links._write(instance['journal'], transaction, 0o600)
+
+    def capabilities(self, writer=None):
+        instance = self.instances[writer if writer is not None else sorted(self.instances)[0]]
         execute = self.worker.transport_command
         selected = {}
         scheduler = execute('cat', '/proc/sys/net/mptcp/scheduler').strip()
@@ -164,9 +218,11 @@ class ServerProtocols:
         mptcp = dict(status='FRESH', schedulers=schedulers,
             scheduler_provenance=scheduler_source,
             congestion_controls=execute('cat', '/proc/sys/net/ipv4/tcp_available_congestion_control').split())
-        mpquic = mqvpn_capabilities(self.shared['binary'])
-        selected['mpquic'] = read_multipath(self.shared['configuration'])
-        override = json.loads(root_file(self.override, True).read_text()) if self.override.exists() else {}
+        if self.shared_mptcp:
+            mptcp['shared_by_all_robots'] = True
+        mpquic = mqvpn_capabilities(instance['shared']['binary'])
+        selected['mpquic'] = read_multipath(instance['shared']['configuration'])
+        override = json.loads(root_file(instance['override'], True).read_text()) if instance['override'].exists() else {}
         selected['mpquic'].update(override.get('mpquic', {}))
         validate_choices(selected, dict(mptcp=mptcp, mpquic=mpquic))
         port = self.worker.profile['mptcp']['port']
@@ -180,19 +236,24 @@ class ServerProtocols:
             error=self.error, delivery='UNMEASURED',
             restart_scope='Protocol changes can restart shared MQVPN or MPTCP proxies, never ROS applications')
 
-    def _units(self, protocols):
+    def _units(self, protocols, writer=None):
+        instance = self.instances[writer if writer is not None else sorted(self.instances)[0]]
         for protocol in protocols:
-            unit = ('multipath-mqvpn-auto-server.service' if protocol == 'mpquic'
-                    else self.settings['shadowsocks_unit'])
+            unit = instance['unit'] if protocol == 'mpquic' else self.settings['shadowsocks_unit']
             subprocess.run(['systemctl', 'restart', unit], check=True,
                 capture_output=True, text=True, timeout=15)
             subprocess.run(['systemctl', 'is-active', '--quiet', unit], check=True, timeout=5)
 
-    def _install(self, selected):
-        for key, sysctl in [('scheduler', 'net.mptcp.scheduler'),
-                           ('congestion_control', 'net.ipv4.tcp_congestion_control')]:
-            self.worker.transport_command('sysctl', '-q', '-w', sysctl+'='+selected['mptcp'][key])
-        Links._write(self.override, selected, 0o600)
+    def _install(self, selected, writer=None):
+        instance = self.instances[writer if writer is not None else sorted(self.instances)[0]]
+        if not self.shared_mptcp:
+            for key, sysctl in [('scheduler', 'net.mptcp.scheduler'),
+                               ('congestion_control', 'net.ipv4.tcp_congestion_control')]:
+                self.worker.transport_command('sysctl', '-q', '-w', sysctl+'='+selected['mptcp'][key])
+            Links._write(instance['override'], selected, 0o600)
+        else:
+            # Only this robot's MQVPN server; the shared MPTCP sysctls stay.
+            Links._write(instance['override'], dict(mpquic=selected['mpquic']), 0o600)
 
     def dispatch(self, identifier, operation, request):
         if identifier not in self.settings['writers']:
@@ -200,8 +261,9 @@ class ServerProtocols:
         if operation.startswith('ports-'):
             if not self.ports: raise ValueError('port management is not root-enrolled')
             return self.ports.dispatch(identifier, operation, request)
+        instance = self.instances[identifier]
         with self.lock:
-            before = self.capabilities()
+            before = self.capabilities(identifier)
             if operation == 'capabilities':
                 if set(request) != {'nonce'}:
                     raise ValueError('unsupported capabilities request')
@@ -212,29 +274,32 @@ class ServerProtocols:
             changed = [p for p in PROTOCOLS if wanted[p] != before['selected'][p]]
             if not changed:
                 return dict(before, changed=False, applications_restarted=False)
+            if self.shared_mptcp and 'mptcp' in changed:
+                raise PermissionError('MPTCP scheduler and congestion control are shared by every robot; '
+                                      'set omr.transports.mptcp in the control PC node.json5 and on every robot')
             if request['revision'] != before['revision']:
                 raise ValueError('protocol revision changed; refresh before editing')
             transaction = dict(status='APPLYING', before=before['selected'], wanted=wanted,
                 writer=identifier, started_at=time.time())
-            Links._write(self.journal, transaction, 0o600)
+            Links._write(instance['journal'], transaction, 0o600)
             try:
-                self._install(wanted); self._units(changed)
-                after = self.capabilities()
+                self._install(wanted, identifier); self._units(changed, identifier)
+                after = self.capabilities(identifier)
                 if after['selected'] != wanted:
                     raise RuntimeError('server protocol readback differs from the selection')
                 transaction['status'] = 'COMMITTED'; self.error = None
-                Links._write(self.journal, transaction, 0o600)
+                Links._write(instance['journal'], transaction, 0o600)
                 return dict(after, changed=True, restarted_protocols=changed, applications_restarted=False)
             except Exception as error:
                 try:
-                    self._install(before['selected']); self._units(changed)
-                    if self.capabilities()['selected'] != before['selected']:
+                    self._install(before['selected'], identifier); self._units(changed, identifier)
+                    if self.capabilities(identifier)['selected'] != before['selected']:
                         raise RuntimeError('rollback readback mismatch')
                     transaction['status'] = 'ROLLED_BACK'
                 except Exception:
                     transaction['status'] = 'ROLLBACK_FAILED'
                 self.error = transaction['status']
-                Links._write(self.journal, transaction, 0o600)
+                Links._write(instance['journal'], transaction, 0o600)
                 raise RuntimeError('server protocol apply failed; '+transaction['status']) from error
 
 
@@ -341,6 +406,16 @@ class ClientProtocols:
         wanted = copy.deepcopy(caps['selected'])
         for protocol, settings in value.items():
             wanted[protocol].update(settings)
+        remote = self.cache['remote']
+        if remote['mptcp'].get('shared_by_all_robots'):
+            # Every robot shares the control PC's MPTCP sysctls.  The Router
+            # follows them (a fresh OMR image starts on its own default)
+            # instead of asking the server for a change it must refuse.
+            shared = remote['selected']['mptcp']
+            if dict(shared, **value.get('mptcp', {})) != shared:
+                raise ValueError('MPTCP scheduler and congestion control are shared by every robot; '
+                                 'set omr.transports.mptcp in the control PC node.json5 and on every robot')
+            wanted['mptcp'] = copy.deepcopy(shared)
         return validate_choices(wanted, caps)
 
     def snapshot(self):

@@ -4,6 +4,7 @@
 
 - [`IMPLEMENTATION_SPECIFICATION.txt`](IMPLEMENTATION_SPECIFICATION.txt): implemented behavior.
 - [`COMMUNICATION_SPEC_FOR_AI_20261208.md`](COMMUNICATION_SPEC_FOR_AI_20261208.md): detailed current communication specification, written as a prompt for an AI explainer (Japanese).
+- [`MULTI_ROBOT_SPEC_FOR_AI_20261208.md`](MULTI_ROBOT_SPEC_FOR_AI_20261208.md): the change that lets one control PC serve several robots, written as a prompt for an AI explainer (Japanese).
 - [`ARCHITECTURE_FLOWS.md`](ARCHITECTURE_FLOWS.md): ROS, policy, Router, backend, and recovery flows.
 - [`architecture.mmd`](architecture.mmd): reusable Mermaid architecture source.
 - [`AUTOMATIC_PORT_CONTROL.txt`](AUTOMATIC_PORT_CONTROL.txt): delegated class-port negotiation.

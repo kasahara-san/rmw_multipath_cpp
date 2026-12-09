@@ -61,6 +61,23 @@ class Links:
             '-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(self.known),
             '-o','ConnectTimeout=3','root@'+ssh['host']]
 
+    def forget_stale(self,pid):
+        """Keep only hot-plug records that belong to QEMU process PID and to a managed NIC.
+
+        Hot-plugged NICs live only as long as their QEMU process: a new
+        appliance (rebuilt, PC rebooted, crash) has none of them, so the
+        records of a previous process are dropped and the NICs re-attached.
+        A NIC removed from `include` (or now excluded) is no longer managed."""
+        if self.pid!=pid:
+            self.carriers.clear();self.pid=pid
+            owner=self.state/'qemu.json'
+            previous=json.loads(owner.read_text()).get('pid') if owner.exists() else None
+            if previous!=pid:self.resources={}
+            self._write(owner,dict(pid=pid),0o600)
+        self.resources={k:v for k,v in self.resources.items()
+            if any(fnmatch.fnmatchcase(v['interface'],p) for p in self.settings['include'])
+            and not any(fnmatch.fnmatchcase(v['interface'],p) for p in self.settings.get('exclude',[]))}
+
     def tick(self):
         now=time.time()
         path=root_file(self.settings['address_status'])
@@ -74,7 +91,7 @@ class Links:
             raise PermissionError('QEMU service executable identity mismatch')
         st=executable.resolve().stat()
         if st.st_uid!=0 or st.st_mode&0o022:raise PermissionError('QEMU executable is writable by another user')
-        if self.pid!=pid:self.carriers.clear();self.pid=pid
+        self.forget_stale(pid)
         monitor=self.settings['qemu_monitor'];uid=self.settings['qemu_uid']
         eligible={}
         for row in observed['interfaces']:
