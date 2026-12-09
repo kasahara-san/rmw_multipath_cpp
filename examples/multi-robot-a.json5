@@ -6,7 +6,7 @@
     router_id: "334adc36ef579b5b2199c9e40f5799de",
   },
   peers: [{ id: "control", zenoh_id: "83d315a9a4264c91b9b4b45ea88b30c5" }],
-  omr: { role: "router", interfaces: "auto", discovery: "multicast" },
+  omr: { role: "router", interfaces: "auto", management_interfaces: ["eno1"], discovery: "multicast" },
   communication: {
     classes: {
       command: { priority: 1, reliability: "reliable", transport: "mpquic" },

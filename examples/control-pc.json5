@@ -1,0 +1,53 @@
+// Sample config/node.json5 for the CONTROL PC (operator side), one robot.
+// Companion: robot-pc.json5.
+//
+// The first part is what `./multipath setup` and `./multipath pair add` write
+// for you; only the communication section at the end is written by hand.
+// Copy the same communication section into the robot's node.json5.
+// Saving the file applies it (after `sudo ./multipath omr` has run once).
+// Every field: reference.json5.
+{
+  schema_version: 3,
+  node: { id: "control", role: "server" },
+  peers: [
+    {
+      id: "robot1",
+      // The robot's management (SSH) address, user and checkout: `omr` uses
+      // them to set the robot up.  Filled in by `pair add`.
+      ssh: { host: "192.0.2.21", user: "ubuntu", repository: "/home/ubuntu/rmw_multipath_cpp" },
+    },
+  ],
+  omr: {
+    interfaces: "auto",               // every other physical NIC carries data
+    management_interfaces: ["eno1"],  // SSH / Internet; never carries ROS data
+  },
+
+  // ---- written by hand: what crosses the network, and how ----
+  communication: {
+    // A traffic class: priority (1 = highest), reliability and transport.
+    classes: {
+      command:   { priority: 1, reliability: "reliable",    transport: "mpquic" },
+      state:     { priority: 3, reliability: "best_effort", transport: "mpquic" },
+      log:       { priority: 4, reliability: "reliable",    transport: "mptcp" },
+      camera:    { priority: 5, reliability: "best_effort", transport: "mpquic",
+                   maximum_frequency_hz: 10, congestion_control: "drop" },
+    },
+    // With rules, only the listed names cross the network (unlisted: "deny").
+    // from / to are node ids.  An action rule covers its goal, cancel,
+    // result, feedback and status.
+    rules: [
+      { kind: "topic", name: "/robot1/odom", type: "nav_msgs/msg/Odometry",
+        class: "state", from: "robot1", to: "control" },
+      { kind: "topic", name: "/robot1/camera/image_raw", type: "sensor_msgs/msg/Image",
+        class: "camera", from: "robot1", to: "control" },
+      { kind: "topic", name: "/robot1/diagnostics", type: "diagnostic_msgs/msg/DiagnosticArray",
+        class: "log", from: "robot1", to: "control" },
+      { kind: "topic", name: "/robot1/cmd_vel", type: "geometry_msgs/msg/Twist",
+        class: "command", from: "control", to: "robot1" },
+      { kind: "service", name: "/robot1/stop", type: "std_srvs/srv/Trigger",
+        class: "command", from: "control", to: "robot1" },
+      { kind: "action", name: "/robot1/navigate_to_pose", type: "nav2_msgs/action/NavigateToPose",
+        class: "command", from: "control", to: "robot1" },
+    ],
+  },
+}

@@ -119,7 +119,7 @@ On the control PC, `pair add` each robot's code; on each robot, `pair add` the c
 - Rewrite it with `./multipath shell [--overlay WS]...`, remove it with `./multipath shell --remove`. The previous file is kept as `~/.bashrc.before-multipath-<time>`.
 - To leave `~/.bashrc` alone, pass `--no-shell` and run `source bringup/activate-rmw.sh` in each terminal.
 
-To use communication classes and allow rules, write the same `communication` section into `node.json5` on every PC now and check it with `./multipath validate` (see [Parameters](#parameters)).
+To use communication classes and allow rules, write the same `communication` section into `node.json5` on every PC now and check it with `./multipath validate` (see [Parameters](#parameters)). Samples to copy: [examples/control-pc.json5](examples/control-pc.json5) and [examples/robot-pc.json5](examples/robot-pc.json5); several robots: [examples/](examples/README.md).
 
 **3. Build OMR (control PC only, once)**
 

@@ -3,10 +3,14 @@
   schema_version: 3,
   node: { id: "control", role: "server", ros_domain_id: 0, logical_domain: 42 },
   peers: [
-    { id: "robot-a", zenoh_id: "334adc36ef579b5b2199c9e40f5799de", namespaces: ["/robot_a"] },
-    { id: "robot-b", zenoh_id: "77fea580c7099d55b284bfe00d2760da", namespaces: ["/robot_b"] },
+    { id: "robot-a", zenoh_id: "334adc36ef579b5b2199c9e40f5799de",
+      ssh: { host: "192.0.2.21", user: "ubuntu", repository: "/home/ubuntu/rmw_multipath_cpp" } },
+    { id: "robot-b", zenoh_id: "77fea580c7099d55b284bfe00d2760da",
+      ssh: { host: "192.0.2.22", user: "ubuntu", repository: "/home/ubuntu/rmw_multipath_cpp" } },
   ],
-  omr: { role: "server", interfaces: "auto", discovery: "multicast" },
+  // Several robots: run `./multipath setup --role server` here, `pair add`
+  // each robot, then `sudo ./multipath omr` sets them all up.
+  omr: { role: "server", interfaces: "auto", management_interfaces: ["eno1"], discovery: "multicast" },
   communication: {
     classes: {
       command: { priority: 1, reliability: "reliable", transport: "mpquic" },

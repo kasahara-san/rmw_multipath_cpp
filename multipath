@@ -90,11 +90,14 @@ launcher() {
   env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" python3 -m multipath.launcher "$@"
 }
 
+# Sets option=(--config ABSOLUTE) from [CONFIG] or [--config CONFIG]; exits on misuse.
 config_option() {
-  [[ $# -le 1 ]] || { echo "multipath: too many arguments" >&2; exit 2; }
+  option=()
+  [[ ${1:-} != --config ]] || shift
+  [[ $# -le 1 ]] || { echo "multipath: too many arguments (expected [CONFIG])" >&2; exit 2; }
   if [[ $# -eq 1 ]]; then
     [[ -r $1 ]] || { echo "multipath: cannot read $1" >&2; exit 2; }
-    printf -- '--config\n%s\n' "$(realpath -- "$1")"
+    option=(--config "$(realpath -- "$1")")
   fi
 }
 
@@ -184,7 +187,7 @@ EOF
     exec python3 "$project/tests/verify_robots.py" "$@"
     ;;
   validate|status)
-    mapfile -t option < <(config_option "$@")
+    config_option "$@"
     exec env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" \
       python3 -m multipath.launcher "$command" "${option[@]}"
     ;;
@@ -192,7 +195,7 @@ EOF
     [[ $# -le 2 ]] || { echo "multipath: render takes [CONFIG] [OUTPUT]" >&2; exit 2; }
     args=(render)
     if [[ $# -ge 1 && -n $1 ]]; then
-      mapfile -t option < <(config_option "$1")
+      config_option "$1"
       args+=("${option[@]}")
     fi
     [[ $# -lt 2 ]] || args+=(--output "$2")

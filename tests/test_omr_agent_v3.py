@@ -22,7 +22,7 @@ def enrollment(value):
         "schema_version": 1, "allowed_uids": [1000], "allowed_gid": 1000,
         "nodes": {
             value["node_id"]: {
-                "role": value["role"], "interfaces": ["eth0", "eth1"],
+                "role": value["role"], "interfaces": ["eth0", "eth1", *value["management_interfaces"]],
                 "peers": {peer["id"]: {"backend_socket": f"/run/omr-{peer['id']}.sock",
                                           "transports": list(peer["transports"])}
                           for peer in value["peers"]},

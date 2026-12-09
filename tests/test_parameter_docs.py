@@ -36,3 +36,24 @@ def test_reference_shows_every_key():
     text = (ROOT / 'examples/reference.json5').read_text()
     missing = sorted(k for k in accepted_keys() if not re.search(r'\b' + k + r'\b', text))
     assert not missing, f'reference.json5 does not show: {missing}'
+
+
+def test_user_samples_are_ready_for_omr():
+    """The samples in examples/README.md pass validation and what `omr` checks."""
+    import sys
+    sys.path.insert(0, str(ROOT/'control'))
+    from multipath.config import load
+    for name in ('control-pc', 'robot-pc', 'multi-robot-control', 'multi-robot-a', 'multi-robot-b'):
+        data = load(ROOT/'examples'/f'{name}.json5')
+        assert data['omr']['management_interfaces'], name
+        ids = {data['node']['id'], *(peer['id'] for peer in data['peers'])}
+        for peer in data['peers']:
+            assert 'mpquic' in peer['transports'], name
+            if data['node']['role'] == 'server':
+                assert peer.get('ssh'), name
+        for rule in data['communication']['rules']:
+            assert {rule['from'], rule['to']} <= ids, (name, rule['name'])
+    control = (ROOT/'examples/control-pc.json5').read_text()
+    robot = (ROOT/'examples/robot-pc.json5').read_text()
+    marker = '// ---- written by hand'
+    assert control[control.index(marker):] == robot[robot.index(marker):]

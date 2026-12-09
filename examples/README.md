@@ -1,23 +1,30 @@
-# Generic configuration examples
+# Configuration examples
 
-Files in this directory describe the reusable middleware without assuming a robot model, ROS namespace, NIC name, or address.
+`./multipath setup` and `./multipath pair add` write `config/node.json5` for you. By hand you normally write only the `communication` section: which ROS names cross the network, with which priority and transport. Start from these samples:
 
 | File | Use |
 |---|---|
-| `simple-server.json5` | Two-PC setup as written by `multipath init` and `multipath pair`; all ROS traffic crosses the WAN |
-| `minimal.json5` | Smallest example with explicit classes and WAN rules (deny-by-default) |
-| `reference.json5` | All supported schema-v3 fields with comments |
-| `multi-robot-control.json5` | One control PC with multiple peers |
-| `multi-robot-a.json5`, `multi-robot-b.json5` | Peer configurations for the multi-robot example |
-| `generic-loopback.yaml` | Internal schema used by the root backend request validator tests |
-| `omr-delegation.example.json` | Administrator enrollment example |
-| `performance-evaluation-paths.json` | Test-path description for repeatable evaluation |
-| `letnote-v3-*.json5` | A recorded physical testbed profile; replace its hardware values |
+| [`control-pc.json5`](control-pc.json5) | Control PC with one robot: what `setup` and `pair` write, plus a `communication` section (topics both ways, a Service and an Action, four classes) |
+| [`robot-pc.json5`](robot-pc.json5) | The robot PC that goes with it (same `communication`) |
+| [`multi-robot-control.json5`](multi-robot-control.json5) | Control PC with two robots; `rules` separate them with `from` / `to` |
+| [`multi-robot-a.json5`](multi-robot-a.json5), [`multi-robot-b.json5`](multi-robot-b.json5) | The two robot PCs that go with it |
+| [`simple-server.json5`](simple-server.json5) | The smallest file: no `communication`, so every ROS name crosses the network in one class |
+| [`reference.json5`](reference.json5) | Every field, with comments |
 
-Normally no file needs to be written by hand: `multipath init` creates `config/node.json5` in the repository and `multipath pair` adds the other PC. Edit the file only to set priorities or to restrict which ROS names cross the WAN; the other examples show those fields.
-
-Validate a file before rendering or starting it:
+Replace the node ids, the management NIC (`eno1`) and the `ssh` entries with yours, or keep the ones `pair add` wrote and copy only `communication`. Check a file before saving it as `config/node.json5`:
 
 ```bash
-./multipath validate examples/minimal.json5
+./multipath validate examples/control-pc.json5
 ```
+
+Once `sudo ./multipath omr` has run, saving `config/node.json5` applies it on that PC; `./multipath status` shows the result (`config_apply`).
+
+Used by tests and development, not needed for normal use:
+
+| File | Use |
+|---|---|
+| `minimal.json5` | Explicit classes and rules with fixed Zenoh ids (live tests) |
+| `letnote-v3-*.json5` | A recorded physical testbed profile |
+| `generic-loopback.yaml` | Internal schema of the root backend request validator tests |
+| `omr-delegation.example.json` | Administrator enrollment example (written by `omr`) |
+| `performance-evaluation-paths.json` | Test-path description for repeatable evaluation |

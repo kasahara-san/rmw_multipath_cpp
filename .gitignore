@@ -16,3 +16,4 @@ state/
 # Per-PC node configuration (multipath init / pair write config/node.json5)
 /config/*
 !/config/README.md
+.vscode/

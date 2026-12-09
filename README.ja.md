@@ -119,7 +119,7 @@ ROS 2 Humble（`/opt/ros/humble`）を入れておきます。それ以外は下
 - 書き直すときは `./multipath shell [--overlay WS]...`、取り除くときは `./multipath shell --remove` です。元のファイルは `~/.bashrc.before-multipath-<時刻>` に残ります。
 - `~/.bashrc` を変えたくない場合は `--no-shell` を付け、端末ごとに `source bringup/activate-rmw.sh` を実行します。
 
-通信クラスや許可ルールを使う場合は、ここで全PCの `node.json5` に同じ `communication` を書き、`./multipath validate` で確認します（「[パラメータ](#パラメータ)」を参照）。
+通信クラスや許可ルールを使う場合は、ここで全PCの `node.json5` に同じ `communication` を書き、`./multipath validate` で確認します（「[パラメータ](#パラメータ)」を参照）。書き写せるサンプルは [examples/control-pc.json5](examples/control-pc.json5) と [examples/robot-pc.json5](examples/robot-pc.json5)、複数台は [examples/](examples/README.md) にあります。
 
 **③ OMRの構築（管制PCだけ、1回）**
 
