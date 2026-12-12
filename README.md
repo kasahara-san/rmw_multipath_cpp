@@ -100,7 +100,7 @@ Install ROS 2 Humble (`/opt/ros/humble`). The commands below install everything 
 - The first build downloads rmw_zenoh, Zenoh and a Rust toolchain into `.deps/` (Internet access and about 6 GB of disk). The first `omr` also downloads the official OpenMPTCProuter image (checked against a pinned SHA-256) and Debian for the server container.
 - Prepare one NIC per data path. The default `omr.interfaces: "auto"` uses every one of them, IPv4 link-local assigns the addresses, and `omr` sets `ipv4.never-default` on them. See [Preparing data paths](#preparing-data-paths).
 - Keep one management NIC (SSH/Internet) on each PC. The control PC must be able to `ssh` to each robot PC through it as the robot's ROS user; a password is fine (it is asked once per robot). The robot's ROS user needs `sudo`.
-- The repository can be at any path on each PC: the pairing code carries it (`peers[].ssh.repository`).
+- Clone this repository on every PC (`git clone <repository URL>`; a private repository needs your Git credentials on each PC). It can be at any path: the pairing code carries it (`peers[].ssh.repository`).
 
 **2. Build and pair (every PC, as the ROS user)**
 
@@ -110,7 +110,7 @@ Install ROS 2 Humble (`/opt/ros/humble`). The commands below install everything 
 ./multipath pair add CODE    # paste the other PC's code (either order)
 ```
 
-On the control PC, `pair add` each robot's code; on each robot, `pair add` the control PC's code. In a terminal, `setup` asks whether this PC is the control PC; answer yes there (or pass `--role server`), which matters with several robots (see [Connecting several robots](#connecting-several-robots)).
+On the control PC, `pair add` each robot's code; on each robot, `pair add` the control PC's code. Each PC's node id is its host name; if two PCs have the same host name, `pair add` stops and asks you to run `./multipath init --force --id NAME` on one of them, then to print its code again and pair again. In a terminal, `setup` asks whether this PC is the control PC; answer yes there (or pass `--role server`), which matters with several robots (see [Connecting several robots](#connecting-several-robots)).
 
 `setup` writes one managed block at the end of `~/.bashrc`. Every new terminal then uses rmw_multipath_cpp and the `ros_domain_id` of `node.json5` (or run `source ~/.bashrc`).
 

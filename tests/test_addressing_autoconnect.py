@@ -56,3 +56,27 @@ def test_autoconnect_setting_is_strict_boolean(tmp_path):
     with pytest.raises(ValueError, match="networkmanager_autoconnect"):
         Addresses(dict(include=["wan*"], networkmanager_autoconnect="yes"),
                   tmp_path, tmp_path/"hook")
+
+
+def test_wired_only_leaves_wifi_and_its_default_route_alone(tmp_path, monkeypatch):
+    """Robot PC: the OMR VM bridges wired NICs only, so its Wi-Fi is never a data NIC."""
+    from multipath import addressing
+    instance = Addresses(dict(include=["*"], data_never_default=True, wired_only=True,
+                              management_interfaces=["eth0"]), tmp_path, tmp_path/"hook")
+    monkeypatch.setattr(addressing, "wireless", lambda name: name.startswith("wl"))
+    monkeypatch.setattr(addressing, "cellular", lambda name: False)
+    calls = []
+
+    def read(argv):
+        calls.append(argv)
+        if argv[:2] == ["ip", "-j"]:
+            return json.dumps([dict(ifname="eth0"), dict(ifname="wlp1"), dict(ifname="enx1")])
+        if argv[:3] == ["ip", "-4", "-j"]:
+            return json.dumps([dict(dev="eth0", metric=100), dict(dev="wlp1", metric=600)])
+        return ""
+
+    instance.read = read
+    monkeypatch.setattr(addressing.Path, "exists", lambda self: True)
+    assert not instance.eligible("wlp1") and instance.eligible("enx1")
+    instance.keep_default_route_off_data([dict(dev="eth0"), dict(dev="wlp1")], {"eth0"})
+    assert not any("modify" in argv for argv in calls)

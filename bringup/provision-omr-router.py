@@ -305,7 +305,9 @@ def main():
         'include': patterns, 'exclude': [], 'management_interfaces': management, 'dhcp': False,
         'table_start': 60100, 'table_end': 60115, 'rule_priority_start': 16100,
         'allow_default_route_interfaces': [], 'networkmanager_autoconnect': True,
-        'data_never_default': True})
+        # The OMR VM bridges wired NICs only: the robot's Wi-Fi is never a data
+        # NIC here (no link-local address, its profile is left alone).
+        'data_never_default': True, 'wired_only': True})
     p.ensure('multipath-addresses', 'install-addresses.py', '/etc/multipath/addressing.input.json',
              '/etc/multipath/addressing.json')
 

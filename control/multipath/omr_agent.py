@@ -168,10 +168,13 @@ def backend_request(intent, peer, classes):
         class_rows[name]["mode"] = class_rows[name].pop("transport")
         if "bandwidth_limit_mbps" in row:
             class_rows[name]["bandwidth_limit_mbps"] = row["bandwidth_limit_mbps"]
+    # Every enabled transport, also one that no class uses yet: otherwise its
+    # settings stay at the OMR image's own default (a fresh image selects
+    # MPTCP bbr), which the control PC may not offer, and OMR rejects the
+    # whole configuration.
     protocols = {name: {"scheduler": settings["scheduler"],
                         "congestion_control": settings["congestion_control"]}
-                 for name, settings in intent["transports"].items()
-                 if settings["enabled"] and any(row["mode"] == name for row in class_rows.values())}
+                 for name, settings in intent["transports"].items() if settings["enabled"]}
     return {"operation": "apply", "mode": default_mode, "site": intent["node_id"],
             "classes": class_rows,
             # Classes are selected by their generated Zenoh multipath class

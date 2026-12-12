@@ -25,6 +25,10 @@ def cellular(name):
     return 'DEVTYPE=wwan' in uevent.split() or bool(flags & 0x80)   # IFF_NOARP
 
 
+def wireless(name):
+    return (Path('/sys/class/net')/name/'wireless').exists()
+
+
 class Addresses:
     def __init__(self, settings, state, hook):
         self.settings = settings
@@ -86,6 +90,8 @@ class Addresses:
                 continue
             if cellular(name):
                 continue
+            if self.settings.get('wired_only') and wireless(name):
+                continue
             if not any(fnmatch.fnmatchcase(name, p) for p in self.settings['include']):
                 continue
             if any(fnmatch.fnmatchcase(name, p) for p in self.settings.get('exclude', [])):
@@ -96,6 +102,7 @@ class Addresses:
     def eligible(self, name):
         """A delegated data NIC: physical and matched by include, not by exclude."""
         return ((Path('/sys/class/net')/name/'device').exists() and not cellular(name) and
+                not (self.settings.get('wired_only') and wireless(name)) and
                 any(fnmatch.fnmatchcase(name, p) for p in self.settings['include']) and
                 not any(fnmatch.fnmatchcase(name, p) for p in self.settings.get('exclude', [])))
 

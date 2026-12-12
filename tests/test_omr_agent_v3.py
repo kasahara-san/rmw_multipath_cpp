@@ -133,3 +133,15 @@ def test_identical_intent_is_reapplied_after_backend_restart(tmp_path, monkeypat
     released = True
     agent.apply(value)
     assert calls == ["status", "apply"]
+
+
+def test_request_sets_every_enabled_transport_even_if_no_class_uses_it(tmp_path):
+    value = intent(tmp_path)
+    node, classes = validate_intent(value, enrollment(value))
+    for row in classes.values():
+        row["transport"] = "mpquic"
+    request = backend_request(value, value["peers"][0], classes)
+    enabled = {name for name, row in value["transports"].items() if row["enabled"]}
+    assert set(request["network"]["protocols"]) == enabled
+    assert request["network"]["protocols"]["mptcp"]["congestion_control"] == \
+        value["transports"]["mptcp"]["congestion_control"]

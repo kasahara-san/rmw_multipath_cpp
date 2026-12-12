@@ -213,7 +213,10 @@ def add_peer(code, config=None):
     peers = source.setdefault("peers", [])
     others = [peer for peer in peers if peer.get("id") != remote["id"]]
     if remote["id"] == node["id"]:
-        raise ConfigError("both PCs use the same node id; rerun `multipath init --id NAME` on one of them")
+        raise ConfigError(f"both PCs use the same node id '{node['id']}' (by default the host name); "
+                          f"on one of them run `./multipath init --force --id NAME` (this rewrites "
+                          f"its config/node.json5), then `./multipath pair code` there and pair "
+                          f"again on both PCs")
     local_fixed = "role" in node or bool(others)
     if remote["fixed"]:
         wanted = "router" if remote["role"] == "server" else "server"

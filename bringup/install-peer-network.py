@@ -63,6 +63,28 @@ uci commit multipath
     for name in ('__init__.py', 'peer_network.py', 'peer_discovery.py', 'managed_endpoints.py',
                  'omr_links.py', 'omr_l2.py', 'server_l2.py', 'telemetry.py', 'mptcp_paths.py', 'flow_qos.py', 'protocol_control.py', 'port_control.py', 'routed_ingress.py'):
         shutil.copyfile(ROOT/'control/multipath'/name, package/name); (package/name).chmod(0o644)
+    # The Zenoh programs that discovery runs (scout and scout responder), with
+    # the private libzenohc.so they load through RPATH $ORIGIN/.. .
+    built = ROOT/'install/rmw_multipath_cpp/lib'
+    programs = package/'bin'; programs.mkdir(exist_ok=True); programs.chmod(0o755)
+    for source, target in ((built/'rmw_multipath_cpp/multipath_scout', programs/'multipath_scout'),
+                           (built/'rmw_multipath_cpp/rmw_zenohd_core', programs/'rmw_zenohd_core'),
+                           (built/'libzenohc.so', package/'libzenohc.so')):
+        if not source.is_file():
+            raise FileNotFoundError(f'{source} is missing; run ./multipath install first')
+        temporary = target.with_name(target.name+'.new')
+        shutil.copyfile(source, temporary); temporary.chmod(0o755); os.replace(temporary, target)
+    # rmw_zenohd_core looks up its share/ directory through the ament index
+    # even when given a configuration file, so the package directory is also
+    # a minimal ament prefix (AMENT_PREFIX_PATH is set by peer_discovery).
+    share = package/'share'
+    shutil.rmtree(share, ignore_errors=True)
+    shutil.copytree(ROOT/'install/rmw_multipath_cpp/share/rmw_multipath_cpp/config',
+                    share/'rmw_multipath_cpp/config')
+    marker = share/'ament_index/resource_index/packages/rmw_multipath_cpp'
+    marker.parent.mkdir(parents=True); marker.write_text('')
+    for path in [share, *share.rglob('*')]:
+        path.chmod(0o755 if path.is_dir() else 0o644)
     profile = Path('/etc/multipath/peer-network.json'); profile.parent.mkdir(exist_ok=True)
     if profile.exists() and json.loads(profile.read_text()) != settings:
         raise FileExistsError('review the installed peer enrollment before changing it')

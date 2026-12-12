@@ -25,6 +25,26 @@ from cryptography import x509
 from cryptography.x509.oid import ExtensionOID
 
 URI = 'urn:rmw-multipath:peer:'
+# Root copies of the Zenoh programs (install-peer-network.py puts them here
+# with their private libzenohc.so one level up, matching their RPATH).  The
+# service cannot read the user's checkout (ProtectHome) and a ROS prefix
+# registration is not part of the normal installation.
+PROGRAM_DIRECTORY = Path('/usr/local/lib/multipath-peer-network/bin')
+
+
+def _program(settings, name):
+    """Command that runs NAME: the root copy, else `ros2 run` (older installs)."""
+    directory = Path(settings.get('program_directory', PROGRAM_DIRECTORY))
+    if (directory/name).is_file():
+        return [str(directory/name)]
+    return ['ros2', 'run', 'rmw_multipath_cpp', name]
+
+
+def _program_environment(settings, environment):
+    """ENVIRONMENT with the root copy's ament prefix (its share/ directory) first."""
+    prefix = str(Path(settings.get('program_directory', PROGRAM_DIRECTORY)).parent)
+    rest = [item for item in environment.get('AMENT_PREFIX_PATH', '').split(':') if item]
+    return dict(environment, AMENT_PREFIX_PATH=':'.join([prefix, *rest]))
 # Four physical interfaces plus their authenticated and bootstrap candidates
 # can make one cycle take longer than twelve seconds on modest CPUs.  Keep a
 # successful proof across two such cycles.  Carrier loss is still removed by
@@ -353,11 +373,12 @@ class Discovery:
                 verify_name_on_connect=True))))
         path = self.state/('scout-responder-'+name+'.json')
         path.write_text(json.dumps(config)); path.chmod(0o600)
-        env = dict(os.environ, ZENOH_ROUTER_CONFIG_URI=str(path), RMW_MULTIPATH_SCOUT_SOURCE_BIND='1')
+        env = _program_environment(settings, dict(os.environ, ZENOH_ROUTER_CONFIG_URI=str(path),
+                                                   RMW_MULTIPATH_SCOUT_SOURCE_BIND='1'))
         for key in ('RMW_MULTIPATH_ROUTER_CONTROL_SOCKET', 'RMW_MULTIPATH_STRICT_LINKS', 'RMW_MULTIPATH_CLASS_LINKS'):
             env.pop(key, None)
         stream = (self.state/('scout-responder-'+name+'.log')).open('a')
-        process = subprocess.Popen(['ros2', 'run', 'rmw_multipath_cpp', 'rmw_zenohd'],
+        process = subprocess.Popen(_program(settings, 'rmw_zenohd_core'),
             env=env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
         self.responders[name] = dict(process=process, stream=stream,
             signature=tuple(sorted((r['ifindex'], r['address']) for r in interfaces)))
@@ -367,9 +388,9 @@ class Discovery:
             autoconnect=[], listen=False), gossip=dict(enabled=False)))
         path = self.state/('scout-'+interface+'.json')
         path.write_text(json.dumps(config)); path.chmod(0o600)
-        process = subprocess.run(['ros2', 'run', 'rmw_multipath_cpp', 'multipath_scout', str(path), '600'],
+        process = subprocess.run(_program(self.settings, 'multipath_scout')+[str(path), '600'],
             capture_output=True, text=True, timeout=5,
-            env=dict(os.environ, RMW_MULTIPATH_SCOUT_SOURCE_BIND='1'))
+            env=_program_environment(self.settings, dict(os.environ, RMW_MULTIPATH_SCOUT_SOURCE_BIND='1')))
         if process.returncode:
             raise RuntimeError('official Zenoh Scout failed: '+process.stderr[-500:])
         now = time.time()
