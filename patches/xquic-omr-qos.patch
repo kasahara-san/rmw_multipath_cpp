@@ -350,10 +350,223 @@ index bc7d136..d567a55 100644
  
      /* copy alpn */
 diff --git a/src/transport/xqc_conn.c b/src/transport/xqc_conn.c
-index 4633ee9..526ad56 100644
+index 4633ee9..e8e5f13 100644
 --- a/src/transport/xqc_conn.c
 +++ b/src/transport/xqc_conn.c
-@@ -3330,6 +3330,11 @@ ssize_t
+@@ -2911,9 +2911,166 @@ xqc_convert_pkt_0rtt_2_1rtt(xqc_connection_t *conn, xqc_packet_out_t *packet_out
+ }
+ 
+ 
++/*
++ * rmw_multipath: a lost packet of a less urgent class (larger RFC 9218
++ * urgency) must not take the congestion window from new data of a more
++ * urgent class.  The engine first resends the lost packets up to the urgency
++ * of the most urgent new data on the path, then sends new data, then the
++ * rest of the lost packets.  Without it, under loss the resent bulk (camera)
++ * data went ahead of every new state and request packet, and their delay
++ * grew to seconds while two robots shared a bottleneck.
++ */
++uint8_t
++xqc_path_retrans_urgency_bound(xqc_connection_t *conn, xqc_path_ctx_t *path,
++                               xqc_send_type_t send_type)
++{
++    uint8_t bound = UINT8_MAX;
++    xqc_send_type_t types[] = {XQC_SEND_TYPE_NORMAL_HIGH_PRI, XQC_SEND_TYPE_NORMAL};
++    xqc_list_head_t *pos;
++    xqc_packet_out_t *po;
++
++    if (send_type != XQC_SEND_TYPE_RETRANS || !conn->retrans_urgency_bounded) {
++        return bound;
++    }
++    /* The queues are ordered by urgency: the first classified packet is
++     * the most urgent one. */
++    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
++        xqc_list_for_each(pos, &path->path_schedule_buf[types[i]]) {
++            po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++            if (po->po_qos_valid) {
++                if (po->po_urgency < bound) {
++                    bound = po->po_urgency;
++                }
++                break;
++            }
++        }
++    }
++    return bound;
++}
++
++/* Within the urgency bound, the fair-queueing start tag of the first new
++ * packet of that urgency: a lost packet of the same urgency with a larger
++ * tag is a bulk stream's retransmission that is behind the new data of a
++ * smaller stream in fair order, so it too waits until after the new data.
++ * UINT64_MAX when there is no such new packet (nothing is deferred). */
++uint64_t
++xqc_path_retrans_tag_bound(xqc_connection_t *conn, xqc_path_ctx_t *path,
++                           xqc_send_type_t send_type, uint8_t urgency_bound)
++{
++    uint64_t bound = UINT64_MAX;
++    xqc_send_type_t types[] = {XQC_SEND_TYPE_NORMAL_HIGH_PRI, XQC_SEND_TYPE_NORMAL};
++    xqc_list_head_t *pos;
++    xqc_packet_out_t *po;
++
++    if (send_type != XQC_SEND_TYPE_RETRANS || !conn->retrans_urgency_bounded
++        || urgency_bound == UINT8_MAX)
++    {
++        return bound;
++    }
++    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
++        xqc_list_for_each(pos, &path->path_schedule_buf[types[i]]) {
++            po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++            if (po->po_qos_valid && po->po_urgency == urgency_bound
++                && po->po_qos_fair)
++            {
++                if (po->po_qos_tag < bound) {
++                    bound = po->po_qos_tag;
++                }
++                break;
++            }
++        }
++    }
++    return bound;
++}
++
++/* A packet that ranks after (urgency_bound, tag_bound): it waits.  Ranks
++ * compare by urgency, then, within one urgency, by fair-queueing start tag.
++ * Unclassified packets (ACK, control frames) never wait. */
++xqc_bool_t
++xqc_path_send_deferred(xqc_packet_out_t *po, uint8_t urgency_bound, uint64_t tag_bound)
++{
++    return po->po_qos_valid
++           && (po->po_urgency > urgency_bound
++               || (po->po_urgency == urgency_bound && po->po_qos_fair
++                   && po->po_qos_tag > tag_bound));
++}
++
++/* The mirror of xqc_path_retrans_urgency_bound/xqc_path_retrans_tag_bound
++ * for new data: while resends wait on PATH, new data that ranks after the
++ * most urgent of them (and, within its urgency, the smallest fair tag) waits
++ * for it.  Without it the engine resent only what ranked before the first
++ * new packet, then sent ALL new data (a camera burst included) and only then
++ * the deferred resends, so a lost state packet waited behind newer camera
++ * packets.  Every resend is scanned: the path buffer is filled across ticks
++ * and is not in rank order. */
++void
++xqc_path_new_data_bound(xqc_connection_t *conn, xqc_path_ctx_t *path,
++    xqc_send_type_t send_type, uint8_t *urgency_bound, uint64_t *tag_bound)
++{
++    xqc_list_head_t *pos;
++    xqc_packet_out_t *po;
++
++    *urgency_bound = UINT8_MAX;
++    *tag_bound = UINT64_MAX;
++    if (!conn->new_data_bounded
++        || (send_type != XQC_SEND_TYPE_NORMAL && send_type != XQC_SEND_TYPE_NORMAL_HIGH_PRI))
++    {
++        return;
++    }
++    xqc_list_for_each(pos, &path->path_schedule_buf[XQC_SEND_TYPE_RETRANS]) {
++        po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        if (po->po_qos_valid && po->po_urgency < *urgency_bound) {
++            *urgency_bound = po->po_urgency;
++        }
++    }
++    if (*urgency_bound == UINT8_MAX) {
++        return;
++    }
++    xqc_list_for_each(pos, &path->path_schedule_buf[XQC_SEND_TYPE_RETRANS]) {
++        po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        if (po->po_qos_valid && po->po_urgency == *urgency_bound && po->po_qos_fair
++            && po->po_qos_tag < *tag_bound)
++        {
++            *tag_bound = po->po_qos_tag;
++        }
++    }
++}
++
++static void
++xqc_path_send_bounds(xqc_connection_t *conn, xqc_path_ctx_t *path, xqc_send_type_t send_type,
++    uint8_t *urgency_bound, uint64_t *tag_bound)
++{
++    if (send_type == XQC_SEND_TYPE_RETRANS) {
++        *urgency_bound = xqc_path_retrans_urgency_bound(conn, path, send_type);
++        *tag_bound = xqc_path_retrans_tag_bound(conn, path, send_type, *urgency_bound);
++    } else {
++        xqc_path_new_data_bound(conn, path, send_type, urgency_bound, tag_bound);
++    }
++}
++
++static ssize_t
++xqc_path_send_burst_packets_parked(xqc_connection_t *conn, xqc_path_ctx_t *path, int congest,
++                                   xqc_send_type_t send_type, xqc_list_head_t *deferred);
++
+ ssize_t
+ xqc_path_send_burst_packets(xqc_connection_t *conn, xqc_path_ctx_t *path, int congest,
+                             xqc_send_type_t send_type)
++{
++    xqc_list_head_t deferred;
++    ssize_t ret;
++
++    xqc_init_list_head(&deferred);
++    ret = xqc_path_send_burst_packets_parked(conn, path, congest, send_type, &deferred);
++    /* the parked packets were ahead of everything still in the buffer */
++    if (!xqc_list_empty(&deferred)) {
++        xqc_list_splice_init(&deferred, &path->path_schedule_buf[send_type]);
++    }
++    return ret;
++}
++
++static ssize_t
++xqc_path_send_burst_packets_parked(xqc_connection_t *conn, xqc_path_ctx_t *path, int congest,
++                                   xqc_send_type_t send_type, xqc_list_head_t *deferred)
+ {
+     ssize_t ret;
+     struct iovec iov_array[XQC_MAX_SEND_MSG_ONCE];
+@@ -2926,10 +3083,23 @@ xqc_path_send_burst_packets(xqc_connection_t *conn, xqc_path_ctx_t *path, int co
+ 
+     /* process packets */
+     xqc_usec_t now = xqc_monotonic_timestamp();
++    uint8_t urgency_bound;
++    uint64_t tag_bound;
++    xqc_path_send_bounds(conn, path, send_type, &urgency_bound, &tag_bound);
+     xqc_list_for_each_safe(pos, next, &path->path_schedule_buf[send_type])
+     {
+         /* process one packet */
+         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        if (xqc_path_send_deferred(packet_out, urgency_bound, tag_bound)) {
++            conn->class_order_deferred++;
++            /* it waits, but must not block the packets behind it (the
++             * buffer is not in rank order).  Park it: the completion below
++             * takes the first `sent` packets of the buffer as the sent ones.
++             * The caller puts the parked packets back in front. */
++            xqc_list_del_init(pos);
++            xqc_list_add_tail(pos, deferred);
++            continue;
++        }
+         iov_array[burst_cnt].iov_base = enc_pkt_array[burst_cnt];
+         iov_array[burst_cnt].iov_len = XQC_CONN_MAX_UDP_PAYLOAD_SIZE;
+ 
+@@ -3066,10 +3236,21 @@ xqc_path_send_packets(xqc_connection_t *conn, xqc_path_ctx_t *path, xqc_list_hea
+     xqc_send_queue_t *send_queue = conn->conn_send_queue;
+ 
+     xqc_usec_t now = xqc_monotonic_timestamp();
++    uint8_t urgency_bound;
++    uint64_t tag_bound;
++    xqc_path_send_bounds(conn, path, send_type, &urgency_bound, &tag_bound);
+ 
+     xqc_list_for_each_safe(pos, next, &path->path_schedule_buf[send_type])
+     {
+         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        if (xqc_path_send_deferred(packet_out, urgency_bound, tag_bound)) {
++            conn->class_order_deferred++;
++            /* it waits, but does not block the packets behind it: the path
++             * buffer is filled across ticks and is not in rank order.  Each
++             * packet here is sent and removed on its own, so skipping is
++             * safe; a stream's later packets rank after it and wait too. */
++            continue;
++        }
+ 
+         if (xqc_check_acked_or_dropped_pkt(conn, packet_out, send_type)) {
+             xqc_log(conn->log, XQC_LOG_DEBUG, "|path:%ui|canceled_bytes:%ud|reinj:%d|",
+@@ -3330,6 +3511,11 @@ ssize_t
  xqc_process_packet_without_pn(xqc_connection_t *conn, xqc_path_ctx_t *path,
                                xqc_packet_out_t *packet_out)
  {
@@ -365,7 +578,7 @@ index 4633ee9..526ad56 100644
      /* directly send to peer */
      ssize_t sent = xqc_send(conn, path, packet_out->po_buf, packet_out->po_used_size);
      xqc_log(conn->log, XQC_LOG_INFO, "|<==|conn:%p|size:%ud|sent:%z|pkt_type:%s|", conn,
-@@ -3353,6 +3358,11 @@ xqc_send_packet_with_pn(xqc_connection_t *conn, xqc_path_ctx_t *path,
+@@ -3353,6 +3539,11 @@ xqc_send_packet_with_pn(xqc_connection_t *conn, xqc_path_ctx_t *path,
      packet_out->po_sent_time = now;
  
      /* send data */
@@ -377,7 +590,78 @@ index 4633ee9..526ad56 100644
      ssize_t sent = xqc_send(conn, path, conn->enc_pkt, conn->enc_pkt_len);
      if (sent != conn->enc_pkt_len) {
          xqc_log(conn->log, XQC_LOG_ERROR,
-@@ -4506,6 +4516,14 @@ xqc_conn_set_dgram_flow_hash(xqc_connection_t *conn, uint32_t flow_hash)
+@@ -3597,6 +3788,70 @@ xqc_conn_transmit_pto_probe_packets_batch(xqc_connection_t *conn)
+     }
+ }
+ 
++static unsigned
++xqc_conn_sent_count(xqc_connection_t *conn)
++{
++    unsigned count = 0;
++    xqc_list_head_t *pos;
++    xqc_path_ctx_t *path;
++
++    xqc_list_for_each(pos, &conn->conn_paths_list) {
++        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
++        count += path->path_send_ctl->ctl_send_count;
++    }
++    return count;
++}
++
++#define XQC_CLASS_ORDER_ROUNDS 16
++
++/* rmw_multipath: send resends and new data in one order (urgency, then
++ * fair-queueing tag).  Each round resends what ranks before the first new
++ * packet, then sends new data that ranks before the most urgent waiting
++ * resend; rounds repeat while anything goes out.  Ranks are strict on both
++ * sides, so one side always moves unless the congestion window is closed.
++ * Then everything else goes within the window as before: new data, then
++ * resends. */
++void
++xqc_conn_send_in_class_order(xqc_connection_t *conn, xqc_bool_t batch)
++{
++    int round;
++
++    conn->class_order_deferred = 0;
++    for (round = 0; round < XQC_CLASS_ORDER_ROUNDS; round++) {
++        unsigned before = xqc_conn_sent_count(conn);
++        conn->retrans_urgency_bounded = 1;
++        if (batch) {
++            xqc_conn_retransmit_lost_packets_batch(conn);
++        } else {
++            xqc_conn_retransmit_lost_packets(conn);
++        }
++        conn->retrans_urgency_bounded = 0;
++        conn->new_data_bounded = 1;
++        if (batch) {
++            xqc_conn_send_packets_batch(conn);
++        } else {
++            xqc_conn_send_packets(conn);
++        }
++        conn->new_data_bounded = 0;
++        if (xqc_conn_sent_count(conn) == before) {
++            break;
++        }
++    }
++    /* Nothing was held back and the rounds ran out of work: everything that
++     * fits the window has gone, and another pass would only retry a socket
++     * that just reported EAGAIN. */
++    if (conn->class_order_deferred == 0 && round < XQC_CLASS_ORDER_ROUNDS) {
++        return;
++    }
++    if (batch) {
++        xqc_conn_send_packets_batch(conn);
++        xqc_conn_retransmit_lost_packets_batch(conn);
++    } else {
++        xqc_conn_send_packets(conn);
++        xqc_conn_retransmit_lost_packets(conn);
++    }
++}
++
+ void
+ xqc_conn_retransmit_lost_packets_batch(xqc_connection_t *conn)
+ {
+@@ -4506,6 +4761,14 @@ xqc_conn_set_dgram_flow_hash(xqc_connection_t *conn, uint32_t flow_hash)
      conn->next_dgram_flow_hash = flow_hash;
  }
  
@@ -392,7 +676,7 @@ index 4633ee9..526ad56 100644
  xqc_int_t
  xqc_conn_reapply_settings(xqc_connection_t *conn, const xqc_conn_settings_t *settings,
                            uint32_t fields)
-@@ -4726,35 +4744,37 @@ xqc_conn_check_token(xqc_connection_t *conn, const unsigned char *enc_data,
+@@ -4726,35 +4989,37 @@ xqc_conn_check_token(xqc_connection_t *conn, const unsigned char *enc_data,
          pos += sizeof(struct in6_addr);
  
      } else {
@@ -439,19 +723,81 @@ index 4633ee9..526ad56 100644
      }
  
 diff --git a/src/transport/xqc_conn.h b/src/transport/xqc_conn.h
-index d32a92d..8f7a159 100644
+index d32a92d..7ef6efe 100644
 --- a/src/transport/xqc_conn.h
 +++ b/src/transport/xqc_conn.h
-@@ -520,6 +520,9 @@ struct xqc_connection_s {
+@@ -520,6 +520,15 @@ struct xqc_connection_s {
      uint64_t next_dgram_id;
      /* WLB scheduler: flow hash hint set by app before datagram_send() */
      uint32_t next_dgram_flow_hash;
 +    uint8_t next_dgram_qos_valid;
++    /* rmw_multipath: see xqc_path_retrans_urgency_bound() */
++    uint8_t retrans_urgency_bounded;
++    /* rmw_multipath: see xqc_path_new_data_bound() */
++    uint8_t new_data_bounded;
++    /* rmw_multipath: packets held back by a bound in this send round */
++    uint32_t class_order_deferred;
 +    uint8_t next_dgram_urgency;
 +    uint8_t next_dgram_dscp;
      /* conn_settings.defer_send_flush: "a wakeup has been armed for work this
       * conn has not been run for yet", so further deferred sends in the same
       * run skip re-arming. Set in xqc_conn_flush_or_defer,
+@@ -641,6 +650,19 @@ ssize_t xqc_path_send_one_packet(xqc_connection_t *conn, xqc_path_ctx_t *path,
+ void xqc_conn_send_packets(xqc_connection_t *conn);
+ void xqc_conn_send_packets_batch(xqc_connection_t *conn);
+ 
++/* rmw_multipath: urgency up to which lost packets go before new data on PATH */
++uint64_t xqc_path_retrans_tag_bound(xqc_connection_t *conn, xqc_path_ctx_t *path,
++    xqc_send_type_t send_type, uint8_t urgency_bound);
++uint8_t xqc_path_retrans_urgency_bound(xqc_connection_t *conn, xqc_path_ctx_t *path,
++    xqc_send_type_t send_type);
++/* rmw_multipath: the most urgent waiting resend on PATH bounds new data */
++void xqc_path_new_data_bound(xqc_connection_t *conn, xqc_path_ctx_t *path,
++    xqc_send_type_t send_type, uint8_t *urgency_bound, uint64_t *tag_bound);
++xqc_bool_t xqc_path_send_deferred(xqc_packet_out_t *po, uint8_t urgency_bound,
++    uint64_t tag_bound);
++/* rmw_multipath: resends and new data in one urgency / fair-tag order */
++void xqc_conn_send_in_class_order(xqc_connection_t *conn, xqc_bool_t batch);
++
+ void xqc_conn_check_path_utilization(xqc_connection_t *conn);
+ uint64_t xqc_conn_get_unscheduled_bytes(xqc_connection_t *conn);
+ 
+diff --git a/src/transport/xqc_engine.c b/src/transport/xqc_engine.c
+index f5c0784..726b6c0 100644
+--- a/src/transport/xqc_engine.c
++++ b/src/transport/xqc_engine.c
+@@ -900,13 +900,11 @@ xqc_engine_conn_logic(xqc_engine_t *engine, xqc_connection_t *conn)
+ 
+         if (xqc_engine_is_sendmmsg_on(engine, conn)) {
+             xqc_conn_transmit_pto_probe_packets_batch(conn);
+-            xqc_conn_retransmit_lost_packets_batch(conn);
+-            xqc_conn_send_packets_batch(conn);
++            xqc_conn_send_in_class_order(conn, XQC_TRUE);
+ 
+         } else {
+             xqc_conn_transmit_pto_probe_packets(conn);
+-            xqc_conn_retransmit_lost_packets(conn);
+-            xqc_conn_send_packets(conn);
++            xqc_conn_send_in_class_order(conn, XQC_FALSE);
+         }
+ 
+         xqc_engine_check_app_limit_after_send(conn);
+@@ -1009,13 +1007,11 @@ xqc_engine_main_logic(xqc_engine_t *engine)
+ 
+             if (xqc_engine_is_sendmmsg_on(engine, conn)) {
+                 xqc_conn_transmit_pto_probe_packets_batch(conn);
+-                xqc_conn_retransmit_lost_packets_batch(conn);
+-                xqc_conn_send_packets_batch(conn);
++                xqc_conn_send_in_class_order(conn, XQC_TRUE);
+ 
+             } else {
+                 xqc_conn_transmit_pto_probe_packets(conn);
+-                xqc_conn_retransmit_lost_packets(conn);
+-                xqc_conn_send_packets(conn);
++                xqc_conn_send_in_class_order(conn, XQC_FALSE);
+             }
+ 
+             xqc_engine_check_app_limit_after_send(conn);
 diff --git a/src/transport/xqc_packet_out.c b/src/transport/xqc_packet_out.c
 index 0d09484..e422d2c 100644
 --- a/src/transport/xqc_packet_out.c
@@ -471,10 +817,10 @@ index 0d09484..e422d2c 100644
      return XQC_OK;
  }
 diff --git a/src/transport/xqc_packet_out.h b/src/transport/xqc_packet_out.h
-index 65672c2..419a5bd 100644
+index 65672c2..e2ff2cc 100644
 --- a/src/transport/xqc_packet_out.h
 +++ b/src/transport/xqc_packet_out.h
-@@ -117,6 +117,11 @@ typedef struct xqc_packet_out_s {
+@@ -117,6 +117,16 @@ typedef struct xqc_packet_out_s {
      /* WLB scheduler: flow hash for datagram flow-affinity scheduling.
       * Set by application via xqc_conn_set_dgram_flow_hash() before send. */
      uint32_t                po_flow_hash;
@@ -483,6 +829,11 @@ index 65672c2..419a5bd 100644
 +    uint8_t                 po_qos_valid;
 +    uint8_t                 po_urgency;
 +    uint8_t                 po_dscp;
++    /* stream that created this classified packet and its start tag for
++       fair queueing among streams of one urgency */
++    xqc_stream_id_t         po_qos_sid;
++    uint64_t                po_qos_tag;
++    uint8_t                 po_qos_fair;    /* po_qos_sid/po_qos_tag are set */
  
      /* Multipath */
      uint16_t                po_path_flag;
@@ -766,10 +1117,85 @@ index c1829fe..7b81e49 100644
  
  xqc_packet_number_t xqc_send_ctl_get_pkt_num_gap(xqc_send_ctl_t *send_ctl, xqc_pkt_num_space_t pns, xqc_packet_number_t front, xqc_packet_number_t back);
 diff --git a/src/transport/xqc_send_queue.c b/src/transport/xqc_send_queue.c
-index f707669..742909d 100644
+index f707669..c32405a 100644
 --- a/src/transport/xqc_send_queue.c
 +++ b/src/transport/xqc_send_queue.c
-@@ -171,8 +171,16 @@ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned
+@@ -138,6 +138,58 @@ xqc_send_queue_get_packet_out(xqc_send_queue_t *send_queue, unsigned need, xqc_p
+     return packet_out;
+ }
+ 
++#define XQC_QOS_REUSE_SCAN_LIMIT 4096   /* above the stream unsent cap (MQVPN 1024) */
++
++/* The unsent packet holding a classified stream's latest data, if the
++ * stream's next frame can go at its end.  It is looked for from the tail:
++ * the first packet that holds a frame of the stream is the one with its
++ * highest offsets.  A packet is not moved past unclassified ones (ACK and
++ * flow control frames), so the stream's packet may sit behind some less
++ * urgent packets and not only at the head of the queue; the scan gives up
++ * after XQC_QOS_REUSE_SCAN_LIMIT packets. */
++static xqc_packet_out_t *
++xqc_send_queue_find_stream_packet(xqc_list_head_t *list, unsigned need,
++    xqc_pkt_type_t pkt_type, xqc_stream_t *stream)
++{
++    const uint32_t busy = XQC_POF_IN_FLIGHT | XQC_POF_LOST | XQC_POF_RETRANSED
++        | XQC_POF_RESEND | XQC_POF_REINJECTED_ORIGIN | XQC_POF_REINJECTED_REPLICA
++        | XQC_POF_IN_PATH_BUF_LIST | XQC_POF_IN_UNACK_LIST | XQC_POF_STREAM_NO_LEN
++        | XQC_POF_USE_FEC | XQC_POF_QOS_PROBING | XQC_POF_PMTUD_PROBING;
++    xqc_packet_out_t *po;
++    xqc_list_head_t *pos;
++    unsigned scanned = 0, i;
++
++    xqc_list_for_each_reverse(pos, list) {
++        if (++scanned > XQC_QOS_REUSE_SCAN_LIMIT) {
++            return NULL;
++        }
++        po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        for (i = 0; i < po->po_stream_frames_idx && i < XQC_MAX_STREAM_FRAME_IN_PO; i++) {
++            if (po->po_stream_frames[i].ps_stream_id == stream->stream_id) {
++                break;
++            }
++        }
++        if (i == po->po_stream_frames_idx || i == XQC_MAX_STREAM_FRAME_IN_PO) {
++            continue;
++        }
++        /* the stream's latest packet: use it or none */
++        if (po->po_qos_valid && po->po_qos_fair && po->po_qos_sid == stream->stream_id
++            && po->po_pkt.pkt_type == pkt_type
++            && po->po_origin == NULL
++            && !(po->po_flag & busy)
++            && xqc_get_po_remained_size(po) >= need
++            && po->po_stream_frames_idx < XQC_MAX_STREAM_FRAME_IN_PO
++            && po->po_stream_frames[po->po_stream_frames_idx - 1].ps_stream_id == stream->stream_id
++            && !(po->po_frame_types & XQC_FRAME_BIT_SID)
++            && !(po->po_frame_types & XQC_FRAME_BIT_REPAIR_SYMBOL))
++        {
++            return po;
++        }
++        return NULL;
++    }
++    return NULL;
++}
++
+ xqc_packet_out_t *
+ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned need, xqc_pkt_type_t pkt_type,
+     xqc_stream_t *stream)
+@@ -166,13 +218,34 @@ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned
+         break;
+     }
+ 
++    /* A classified packet is ordered ahead of less urgent ones, so the
++     * stream's last packet is usually not the tail: look for it, or every
++     * small write (an HTTP/3 DATA frame header and its payload, for one)
++     * would take a packet of its own. */
++    if (stream->qos_valid && stream->stream_priority != XQC_STREAM_PRI_HIGH) {
++        packet_out = xqc_send_queue_find_stream_packet(list, need, pkt_type, stream);
++        if (packet_out != NULL) {
++            return packet_out;
++        }
++    }
++
+     packet_out = xqc_packet_out_get_and_insert_send(send_queue, pkt_type);
+     if (packet_out == NULL) {
          return NULL;
      }
      
@@ -777,16 +1203,78 @@ index f707669..742909d 100644
 +        packet_out->po_qos_valid = 1;
 +        packet_out->po_urgency = stream->qos_urgency;
 +        packet_out->po_dscp = stream->qos_dscp;
++        packet_out->po_qos_sid = stream->stream_id;
++        packet_out->po_qos_fair = 1;
 +    }
      if (stream->stream_priority == XQC_STREAM_PRI_HIGH) {
          xqc_send_queue_move_to_high_pri(&packet_out->po_list, send_queue);
 +
 +    } else if (packet_out->po_qos_valid) {
-+        xqc_send_queue_order_by_urgency(&packet_out->po_list, list);
++        xqc_send_queue_order_fair(send_queue, &packet_out->po_list, list, stream);
      }
  
      if (pkt_type == XQC_PTYPE_0RTT) {
-@@ -354,10 +362,57 @@ xqc_send_queue_move_to_tail(xqc_list_head_t *pos, xqc_list_head_t *head)
+@@ -340,6 +413,59 @@ xqc_send_queue_get_unsent_packets_num(xqc_send_queue_t *send_queue)
+ }
+ 
+ 
++static uint64_t
++xqc_send_queue_count_list_upto_urgency(xqc_list_head_t *head, uint8_t urgency,
++    uint64_t count, uint64_t limit)
++{
++    xqc_list_head_t *pos;
++    xqc_packet_out_t *po;
++    xqc_list_for_each(pos, head) {
++        if (count >= limit) {
++            break;
++        }
++        po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        /* a packet without a class (ACK, control frames) counts as urgent */
++        if (!po->po_qos_valid || po->po_urgency <= urgency) {
++            count++;
++        }
++    }
++    return count;
++}
++
++/*
++ * Unsent packets at least as urgent as `urgency` (smaller is more urgent),
++ * counted until `limit`. Used so that max_stream_unsent_packets bounds each
++ * urgency's own backlog: a full backlog of less urgent packets must not keep
++ * a more urgent stream from writing, or the more urgent stream waits for the
++ * bulk backlog to drain and the priority is inverted at admission.
++ */
++uint64_t
++xqc_send_queue_count_unsent_upto_urgency(xqc_send_queue_t *send_queue,
++    uint8_t urgency, uint64_t limit)
++{
++    uint64_t count = 0;
++    count = xqc_send_queue_count_list_upto_urgency(
++        &send_queue->sndq_send_packets_high_pri, urgency, count, limit);
++    count = xqc_send_queue_count_list_upto_urgency(
++        &send_queue->sndq_send_packets, urgency, count, limit);
++    count = xqc_send_queue_count_list_upto_urgency(
++        &send_queue->sndq_lost_packets, urgency, count, limit);
++    count = xqc_send_queue_count_list_upto_urgency(
++        &send_queue->sndq_pto_probe_packets, urgency, count, limit);
++
++    xqc_list_head_t *pos;
++    xqc_path_ctx_t *path;
++    xqc_list_for_each(pos, &send_queue->sndq_conn->conn_paths_list) {
++        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
++        for (xqc_send_type_t type = 0; type < XQC_SEND_TYPE_N; type++) {
++            count = xqc_send_queue_count_list_upto_urgency(
++                &path->path_schedule_buf[type], urgency, count, limit);
++        }
++    }
++    return count;
++}
++
++
+ void
+ xqc_send_queue_move_to_head(xqc_list_head_t *pos, xqc_list_head_t *head)
+ {
+@@ -354,10 +480,202 @@ xqc_send_queue_move_to_tail(xqc_list_head_t *pos, xqc_list_head_t *head)
      xqc_list_add_tail(pos, head);
  }
  
@@ -820,6 +1308,151 @@ index f707669..742909d 100644
 +    xqc_list_add(pos, it);
 +}
 +
++/* Order a new classified packet by urgency and, within its urgency, by
++ * start-time fair queueing over the streams of that urgency.  Service is
++ * counted in bytes (xqc_send_queue_charge_fair), so a stream of many small
++ * messages is not limited to as many packets as a bulk stream: the start tag is the larger of the stream's last
++ * finish tag and the class's virtual time.  The virtual time follows the
++ * start tag of the oldest queued packet of the class and never decreases;
++ * once the class has drained it moves up to the largest finish tag handed
++ * out, so a stream that sent a burst earlier is not put behind a stream
++ * that only started now.  A stream that has been idle therefore
++ * enters next to the head instead of behind a bulk stream's backlog, and
++ * backlogged streams of one urgency alternate packet by packet.  Each
++ * stream's own packets keep their order (their tags only grow); unclassified
++ * and more urgent packets are never passed; packets of a less urgent class
++ * are passed as before.  The list stays congestion controlled: only which
++ * packet the next cwnd opening takes changes. */
++void
++xqc_send_queue_order_fair(xqc_send_queue_t *send_queue, xqc_list_head_t *pos,
++    xqc_list_head_t *head, xqc_stream_t *stream)
++{
++    xqc_packet_out_t *packet, *queued;
++    xqc_list_head_t *it;
++    uint64_t *vtime, *vmax;
++    int queued_class = 0;
++
++    packet = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++    if (!packet->po_qos_valid) {
++        return;
++    }
++    vtime = &send_queue->sndq_qos_vtime[packet->po_urgency & 7];
++    vmax = &send_queue->sndq_qos_vmax[packet->po_urgency & 7];
++    /* The oldest queued packet of the class is the one with the smallest
++     * tag.  Look at the whole queue: it is not always in urgency order
++     * (packets of a failed path go back to its head unsorted, RESET_STREAM
++     * packets are unclassified), and stopping at the first less urgent
++     * packet would take a queued class for a drained one and move the
++     * virtual time up to vmax, behind the whole bulk backlog. */
++    uint64_t oldest = UINT64_MAX;
++    xqc_list_for_each(it, head) {
++        queued = xqc_list_entry(it, xqc_packet_out_t, po_list);
++        if (it == pos || !queued->po_qos_valid || !queued->po_qos_fair) {
++            continue;
++        }
++        if (queued->po_urgency == packet->po_urgency) {
++            queued_class = 1;
++            oldest = xqc_min(oldest, queued->po_qos_tag);
++        }
++    }
++    if (queued_class) {
++        *vtime = xqc_max(*vtime, oldest);
++    } else {
++        *vtime = xqc_max(*vtime, *vmax);
++    }
++    packet->po_qos_tag = xqc_max(*vtime, stream->qos_ftag);
++    stream->qos_ftag = packet->po_qos_tag;
++    *vmax = xqc_max(*vmax, stream->qos_ftag);
++    xqc_send_queue_order_by_tag(pos, head);
++}
++
++/* Charge bytes a classified stream has just framed to its finish tag.  A
++ * per-frame overhead keeps tiny writes from being free. */
++void
++xqc_send_queue_charge_fair(xqc_send_queue_t *send_queue, xqc_stream_t *stream, uint64_t bytes)
++{
++    uint64_t *vmax;
++
++    if (!stream->qos_valid) {
++        return;
++    }
++    vmax = &send_queue->sndq_qos_vmax[stream->qos_urgency & 7];
++    stream->qos_ftag += bytes + XQC_FAIR_FRAME_OVERHEAD;
++    *vmax = xqc_max(*vmax, stream->qos_ftag);
++}
++
++/* Move a classified packet that already has its start tag to its place by
++ * urgency and start tag; unclassified and more urgent packets are not
++ * passed, and equal tags keep their order. */
++void
++xqc_send_queue_order_by_tag(xqc_list_head_t *pos, xqc_list_head_t *head)
++{
++    xqc_packet_out_t *packet, *queued;
++    xqc_list_head_t *it;
++
++    packet = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++    if (!packet->po_qos_valid) {
++        return;
++    }
++    for (it = pos->prev; it != head; it = it->prev) {
++        queued = xqc_list_entry(it, xqc_packet_out_t, po_list);
++        if (!queued->po_qos_valid || queued->po_urgency < packet->po_urgency
++            || (queued->po_urgency == packet->po_urgency
++                && queued->po_qos_tag <= packet->po_qos_tag))
++        {
++            break;
++        }
++    }
++    if (it == pos->prev) {
++        return;
++    }
++    xqc_list_del_init(pos);
++    xqc_list_add(pos, it);
++}
++
++static uint64_t
++xqc_send_queue_count_list_of_stream(xqc_list_head_t *head, xqc_stream_id_t sid,
++    uint64_t count, uint64_t limit)
++{
++    xqc_list_head_t *pos;
++    xqc_packet_out_t *po;
++
++    xqc_list_for_each(pos, head) {
++        if (count >= limit) {
++            break;
++        }
++        po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        if (po->po_qos_valid && po->po_qos_fair && po->po_qos_sid == sid) {
++            count++;
++        }
++    }
++    return count;
++}
++
++/* Unsent classified packets one stream created, counted up to limit, over
++ * the same lists as the unsent cap. */
++uint64_t
++xqc_send_queue_count_unsent_of_stream(xqc_send_queue_t *send_queue, xqc_stream_id_t sid, uint64_t limit)
++{
++    xqc_connection_t *conn = send_queue->sndq_conn;
++    xqc_list_head_t *pos, *next;
++    xqc_path_ctx_t *path;
++    uint64_t count = 0;
++    int type;
++
++    count = xqc_send_queue_count_list_of_stream(&send_queue->sndq_send_packets_high_pri, sid, count, limit);
++    count = xqc_send_queue_count_list_of_stream(&send_queue->sndq_send_packets, sid, count, limit);
++    count = xqc_send_queue_count_list_of_stream(&send_queue->sndq_lost_packets, sid, count, limit);
++    count = xqc_send_queue_count_list_of_stream(&send_queue->sndq_pto_probe_packets, sid, count, limit);
++    xqc_list_for_each_safe(pos, next, &conn->conn_paths_list) {
++        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
++        for (type = 0; type < XQC_SEND_TYPE_N; type++) {
++            count = xqc_send_queue_count_list_of_stream(&path->path_schedule_buf[type], sid, count, limit);
++        }
++    }
++    return count;
++}
++
  void
  xqc_send_queue_move_to_high_pri(xqc_list_head_t *pos, xqc_send_queue_t *send_queue)
  {
@@ -844,29 +1477,57 @@ index f707669..742909d 100644
      xqc_list_add_tail(pos, &send_queue->sndq_send_packets_high_pri);
  }
  
-@@ -381,6 +436,7 @@ xqc_send_queue_copy_to_lost(xqc_packet_out_t *packet_out, xqc_send_queue_t *send
+@@ -381,6 +699,10 @@ xqc_send_queue_copy_to_lost(xqc_packet_out_t *packet_out, xqc_send_queue_t *send
      }
  
      xqc_send_queue_insert_lost(&new_po->po_list, &send_queue->sndq_lost_packets);
-+    xqc_send_queue_order_by_urgency(&new_po->po_list, &send_queue->sndq_lost_packets);
++    /* a retransmission keeps the fair-queueing start tag of its original,
++       so a small stream's lost packet does not wait behind a bulk stream's
++       retransmissions of the same urgency */
++    xqc_send_queue_order_by_tag(&new_po->po_list, &send_queue->sndq_lost_packets);
      send_queue->sndq_packets_used++;
      if (mark_retrans) {
          packet_out->po_flag |= XQC_POF_RETRANSED;
 diff --git a/src/transport/xqc_send_queue.h b/src/transport/xqc_send_queue.h
-index da7432f..f09a8b4 100644
+index da7432f..5004a47 100644
 --- a/src/transport/xqc_send_queue.h
 +++ b/src/transport/xqc_send_queue.h
-@@ -87,6 +87,8 @@ void xqc_send_queue_move_to_head(xqc_list_head_t *pos, xqc_list_head_t *head);
+@@ -31,6 +31,10 @@ typedef struct xqc_send_queue_s {
+ 
+     xqc_bool_t                  sndq_full;
+ 
++    /* fair queueing within an urgency: virtual time (never decreases) and
++       the largest finish tag handed out, per urgency */
++    uint64_t                    sndq_qos_vtime[8];
++    uint64_t                    sndq_qos_vmax[8];
+ } xqc_send_queue_t;
+ 
+ 
+@@ -50,6 +54,8 @@ xqc_send_queue_release_enough_space(xqc_send_queue_t *send_queue)
+             >= (send_queue->sndq_packets_used_max / XQC_SNDQ_RELEASE_ENOUGH_SPACE_TH);
+ }
+ uint64_t xqc_send_queue_get_unsent_packets_num(xqc_send_queue_t *send_queue);
++uint64_t xqc_send_queue_count_unsent_upto_urgency(xqc_send_queue_t *send_queue,
++    uint8_t urgency, uint64_t limit);
+ 
+ 
+ xqc_send_queue_t *xqc_send_queue_create(xqc_connection_t *conn);
+@@ -87,6 +93,13 @@ void xqc_send_queue_move_to_head(xqc_list_head_t *pos, xqc_list_head_t *head);
  void xqc_send_queue_move_to_tail(xqc_list_head_t *pos, xqc_list_head_t *head);
  void xqc_send_queue_move_to_high_pri(xqc_list_head_t *pos, xqc_send_queue_t *send_queue);
  
 +void xqc_send_queue_order_by_urgency(xqc_list_head_t *pos, xqc_list_head_t *head);
++void xqc_send_queue_order_fair(xqc_send_queue_t *send_queue, xqc_list_head_t *pos, xqc_list_head_t *head, xqc_stream_t *stream);
++#define XQC_FAIR_FRAME_OVERHEAD 32
++void xqc_send_queue_order_by_tag(xqc_list_head_t *pos, xqc_list_head_t *head);
++void xqc_send_queue_charge_fair(xqc_send_queue_t *send_queue, xqc_stream_t *stream, uint64_t bytes);
++uint64_t xqc_send_queue_count_unsent_of_stream(xqc_send_queue_t *send_queue, xqc_stream_id_t sid, uint64_t limit);
 +
  void xqc_send_queue_copy_to_lost(xqc_packet_out_t *packet_out, xqc_send_queue_t *send_queue, xqc_bool_t mark_retrans);
  void xqc_send_queue_copy_to_probe(xqc_packet_out_t *packet_out, xqc_send_queue_t *send_queue, xqc_path_ctx_t *path);
  
 diff --git a/src/transport/xqc_stream.c b/src/transport/xqc_stream.c
-index 2279bd6..00f019d 100644
+index 2279bd6..ee94a7a 100644
 --- a/src/transport/xqc_stream.c
 +++ b/src/transport/xqc_stream.c
 @@ -1721,8 +1721,11 @@ xqc_stream_recv(xqc_stream_t *stream, unsigned char *recv_buf, size_t recv_buf_s
@@ -883,22 +1544,67 @@ index 2279bd6..00f019d 100644
              stream->stream_data_in.next_read_offset += frame_left;
              stream_frame->next_read_offset = stream_frame->data_length;
              read += frame_left;
+@@ -1842,7 +1845,22 @@ xqc_stream_send(xqc_stream_t *stream, unsigned char *send_data, size_t send_data
+ 
+         if (conn->conn_settings.max_stream_unsent_packets
+             && xqc_send_queue_get_unsent_packets_num(conn->conn_send_queue)
+-                   >= conn->conn_settings.max_stream_unsent_packets)
++                   >= conn->conn_settings.max_stream_unsent_packets
++            /* the cap holds per urgency: only as urgent or more urgent
++               unsent packets keep a stream with a class from writing */
++            && (!stream->qos_valid
++                || (xqc_send_queue_count_unsent_upto_urgency(
++                        conn->conn_send_queue, stream->qos_urgency,
++                        conn->conn_settings.max_stream_unsent_packets)
++                    >= conn->conn_settings.max_stream_unsent_packets
++                    /* a classified stream with only a few packets of its
++                       own queued may still write: a bulk stream of the same
++                       urgency filling the cap must not shut the others out
++                       (fair queueing then lets those packets through) */
++                    && xqc_send_queue_count_unsent_of_stream(
++                           conn->conn_send_queue, stream->stream_id,
++                           XQC_STREAM_FAIR_SHARE_PACKETS)
++                       >= XQC_STREAM_FAIR_SHARE_PACKETS)))
+         {
+             ret = -XQC_EAGAIN;
+             goto do_buff;
+@@ -1881,6 +1899,7 @@ xqc_stream_send(xqc_stream_t *stream, unsigned char *send_data, size_t send_data
+         }
+ 
+         offset += send_data_written;
++        xqc_send_queue_charge_fair(conn->conn_send_queue, stream, send_data_written);
+         if (fin_only) {
+             fin_only_done = 1;
+             break;
 diff --git a/src/transport/xqc_stream.h b/src/transport/xqc_stream.h
-index 3ccd004..eefe06a 100644
+index 3ccd004..2d6ad2d 100644
 --- a/src/transport/xqc_stream.h
 +++ b/src/transport/xqc_stream.h
-@@ -251,6 +251,9 @@ struct xqc_stream_s {
+@@ -5,6 +5,9 @@
+ #ifndef _XQC_STREAM_H_INCLUDED_
+ #define _XQC_STREAM_H_INCLUDED_
+ 
++/* unsent packets a classified stream may always keep queued, cap or not */
++#define XQC_STREAM_FAIR_SHARE_PACKETS 16
++
+ #include <xquic/xquic_typedef.h>
+ #include <xquic/xquic.h>
+ #include "src/common/xqc_list.h"
+@@ -251,6 +254,12 @@ struct xqc_stream_s {
      char end_trans_state[XQC_STREAM_TRANSPORT_STATE_SZ];
  
      xqc_stream_priority_t stream_priority;
 +    uint8_t qos_valid;
 +    uint8_t qos_urgency;
 +    uint8_t qos_dscp;
++    /* fair queueing: bytes of service this stream has been given, as a
++       finish tag in its urgency's virtual time */
++    uint64_t qos_ftag;
      struct {
          xqc_flag_t enable_fec;
  
 diff --git a/tests/unittest/main.c b/tests/unittest/main.c
-index 8c14f76..e9cfb6c 100644
+index 8c14f76..1783635 100644
 --- a/tests/unittest/main.c
 +++ b/tests/unittest/main.c
 @@ -466,6 +466,8 @@ main(int argc, char *argv[])
@@ -925,12 +1631,24 @@ index 8c14f76..e9cfb6c 100644
          || !CU_add_test(pSuite, "xqc_test_rfc9001_chacha20_hp_mask",
                          xqc_test_rfc9001_chacha20_hp_mask)
          || !CU_add_test(pSuite, "xqc_test_rfc9001_chacha20_hp_unaligned_sample",
-@@ -832,6 +842,8 @@ main(int argc, char *argv[])
+@@ -832,6 +842,20 @@ main(int argc, char *argv[])
          || !CU_add_test(pSuite,
                          "xqc_test_path_validation_timer_not_extended_by_packet",
                          xqc_test_path_validation_timer_not_extended_by_packet)
 +        || !CU_add_test(pSuite, "xqc_test_send_ctl_loss_per_queue_class",
 +                        xqc_test_send_ctl_loss_per_queue_class)
++        || !CU_add_test(pSuite, "xqc_test_send_ctl_retrans_urgency_bound",
++                        xqc_test_send_ctl_retrans_urgency_bound)
++        || !CU_add_test(pSuite, "xqc_test_send_ctl_new_data_bound",
++                        xqc_test_send_ctl_new_data_bound)
++        || !CU_add_test(pSuite, "xqc_test_send_queue_fair_vtime_unsorted",
++                        xqc_test_send_queue_fair_vtime_unsorted)
++        || !CU_add_test(pSuite, "xqc_test_send_queue_unsent_upto_urgency",
++                        xqc_test_send_queue_unsent_upto_urgency)
++        || !CU_add_test(pSuite, "xqc_test_send_queue_fair_within_urgency",
++                        xqc_test_send_queue_fair_within_urgency)
++        || !CU_add_test(pSuite, "xqc_test_send_queue_reuse_stream_packet_in_band",
++                        xqc_test_send_queue_reuse_stream_packet_in_band)
          || !CU_add_test(pSuite, "xqc_test_send_ctl_update_rtt_ack_delay_cap",
                          xqc_test_send_ctl_update_rtt_ack_delay_cap)
          || !CU_add_test(pSuite,
@@ -1136,10 +1854,18 @@ index 37ec422..2a0e2e1 100644
  void xqc_test_empty_pkt();
  void xqc_test_stateless_reset_parse_boundary(void);
 diff --git a/tests/unittest/xqc_send_ctl_test.c b/tests/unittest/xqc_send_ctl_test.c
-index c423076..9ee96a5 100644
+index c423076..688b110 100644
 --- a/tests/unittest/xqc_send_ctl_test.c
 +++ b/tests/unittest/xqc_send_ctl_test.c
-@@ -1220,3 +1220,52 @@ xqc_test_send_ctl_key_phase_acked_by_sent_packet_only(void)
+@@ -11,6 +11,7 @@
+ #include "src/common/xqc_malloc.h"
+ #include "src/transport/xqc_send_ctl.h"
+ #include "src/transport/xqc_send_queue.h"
++#include "src/transport/xqc_stream.h"
+ #include "src/transport/xqc_conn.h"
+ #include "src/transport/xqc_multipath.h"
+ #include "src/transport/xqc_transport_params.h"
+@@ -1220,3 +1221,496 @@ xqc_test_send_ctl_key_phase_acked_by_sent_packet_only(void)
  
      xqc_engine_destroy(conn->engine);
  }
@@ -1192,15 +1918,465 @@ index c423076..9ee96a5 100644
 +
 +    xqc_engine_destroy(conn->engine);
 +}
++
++
++/*
++ * Lost packets of a less urgent class wait for new data of a more urgent
++ * class on the same path: the bound is the urgency of the first classified
++ * new packet, and only while the engine resends ahead of new data.
++ */
++void
++xqc_test_send_ctl_retrans_urgency_bound(void)
++{
++    xqc_connection_t *conn = test_engine_connect();
++    CU_ASSERT_FATAL(conn != NULL);
++    xqc_path_ctx_t *path = conn->conn_initial_path;
++    xqc_packet_out_t control = {0}, state = {0}, camera = {0};
++
++    CU_ASSERT_EQUAL(xqc_path_retrans_urgency_bound(conn, path, XQC_SEND_TYPE_RETRANS), UINT8_MAX);
++    conn->retrans_urgency_bounded = 1;
++    CU_ASSERT_EQUAL(xqc_path_retrans_urgency_bound(conn, path, XQC_SEND_TYPE_RETRANS), UINT8_MAX);
++
++    control.po_qos_valid = 0;               /* ACK / control: not a bound */
++    state.po_qos_valid = 1; state.po_urgency = 3;
++    camera.po_qos_valid = 1; camera.po_urgency = 5;
++    xqc_list_add_tail(&control.po_list, &path->path_schedule_buf[XQC_SEND_TYPE_NORMAL]);
++    xqc_list_add_tail(&state.po_list, &path->path_schedule_buf[XQC_SEND_TYPE_NORMAL]);
++    xqc_list_add_tail(&camera.po_list, &path->path_schedule_buf[XQC_SEND_TYPE_NORMAL]);
++    CU_ASSERT_EQUAL(xqc_path_retrans_urgency_bound(conn, path, XQC_SEND_TYPE_RETRANS), 3);
++    /* within the bound urgency, the first fair-queued new packet's tag */
++    CU_ASSERT_EQUAL(xqc_path_retrans_tag_bound(conn, path, XQC_SEND_TYPE_RETRANS, 3), UINT64_MAX);
++    state.po_qos_fair = 1; state.po_qos_tag = 500;
++    CU_ASSERT_EQUAL(xqc_path_retrans_tag_bound(conn, path, XQC_SEND_TYPE_RETRANS, 3), 500);
++    CU_ASSERT_EQUAL(xqc_path_retrans_tag_bound(conn, path, XQC_SEND_TYPE_NORMAL, 3), UINT64_MAX);
++    CU_ASSERT_EQUAL(xqc_path_retrans_tag_bound(conn, path, XQC_SEND_TYPE_RETRANS, UINT8_MAX), UINT64_MAX);
++    /* only resends are bounded, and not after the new data went */
++    CU_ASSERT_EQUAL(xqc_path_retrans_urgency_bound(conn, path, XQC_SEND_TYPE_NORMAL), UINT8_MAX);
++    conn->retrans_urgency_bounded = 0;
++    CU_ASSERT_EQUAL(xqc_path_retrans_urgency_bound(conn, path, XQC_SEND_TYPE_RETRANS), UINT8_MAX);
++
++    xqc_list_del_init(&control.po_list);
++    xqc_list_del_init(&state.po_list);
++    xqc_list_del_init(&camera.po_list);
++    xqc_engine_destroy(conn->engine);
++}
++
++
++void
++xqc_test_send_queue_unsent_upto_urgency(void)
++{
++    xqc_connection_t *conn = test_engine_connect();
++    CU_ASSERT_FATAL(conn != NULL);
++    xqc_send_queue_t *sq = conn->conn_send_queue;
++    xqc_path_ctx_t *path = conn->conn_initial_path;
++    xqc_packet_out_t camera[6], state, control;
++    memset(camera, 0, sizeof(camera));
++    memset(&state, 0, sizeof(state));
++    memset(&control, 0, sizeof(control));
++
++    for (int i = 0; i < 6; i++) {
++        camera[i].po_qos_valid = 1; camera[i].po_urgency = 4;
++        xqc_list_add_tail(&camera[i].po_list,
++                          i < 3 ? &sq->sndq_send_packets
++                                : &path->path_schedule_buf[XQC_SEND_TYPE_NORMAL]);
++    }
++    /* a camera backlog does not count against a more urgent class */
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_upto_urgency(sq, 3, 4), 0);
++    /* but it does against its own class, up to the limit */
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_upto_urgency(sq, 4, 4), 4);
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_upto_urgency(sq, 7, 100), 6);
++
++    state.po_qos_valid = 1; state.po_urgency = 3;
++    xqc_list_add_tail(&state.po_list, &sq->sndq_lost_packets);
++    control.po_qos_valid = 0;          /* ACK / control frames count as urgent */
++    xqc_list_add_tail(&control.po_list, &sq->sndq_send_packets);
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_upto_urgency(sq, 3, 100), 2);
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_upto_urgency(sq, 0, 100), 1);
++
++    for (int i = 0; i < 6; i++) {
++        xqc_list_del_init(&camera[i].po_list);
++    }
++    xqc_list_del_init(&state.po_list);
++    xqc_list_del_init(&control.po_list);
++    xqc_engine_destroy(conn->engine);
++}
++
++
++static void
++xqc_test_fair_enqueue(xqc_send_queue_t *sq, xqc_list_head_t *head, xqc_packet_out_t *po, xqc_stream_t *st)
++{
++    po->po_qos_valid = 1;
++    po->po_urgency = st->qos_urgency;
++    po->po_qos_sid = st->stream_id;
++    po->po_qos_fair = 1;
++    xqc_list_add_tail(&po->po_list, head);
++    xqc_send_queue_order_fair(sq, &po->po_list, head, st);
++    xqc_send_queue_charge_fair(sq, st, 1000);   /* a full packet */
++}
++
++static void
++xqc_test_fair_enqueue_small(xqc_send_queue_t *sq, xqc_list_head_t *head, xqc_packet_out_t *po, xqc_stream_t *st)
++{
++    po->po_qos_valid = 1;
++    po->po_urgency = st->qos_urgency;
++    po->po_qos_sid = st->stream_id;
++    po->po_qos_fair = 1;
++    xqc_list_add_tail(&po->po_list, head);
++    xqc_send_queue_order_fair(sq, &po->po_list, head, st);
++    xqc_send_queue_charge_fair(sq, st, 68);     /* a small message */
++}
++
++void
++xqc_test_send_queue_fair_within_urgency(void)
++{
++    xqc_connection_t *conn = test_engine_connect();
++    CU_ASSERT_FATAL(conn != NULL);
++    xqc_send_queue_t *sq = conn->conn_send_queue;
++    xqc_list_head_t *head = &sq->sndq_send_packets;
++    xqc_stream_t camera, state, control;
++    xqc_packet_out_t cam[8], st[3], ctl, *order[12];
++    xqc_list_head_t *pos;
++    int n = 0;
++    memset(&camera, 0, sizeof(camera)); memset(&state, 0, sizeof(state));
++    memset(&control, 0, sizeof(control));
++    memset(cam, 0, sizeof(cam)); memset(st, 0, sizeof(st)); memset(&ctl, 0, sizeof(ctl));
++    camera.stream_id = 4; camera.qos_urgency = 4; camera.qos_valid = 1;
++    state.stream_id = 8; state.qos_urgency = 4; state.qos_valid = 1;
++    control.stream_id = 12; control.qos_urgency = 1; control.qos_valid = 1;
++
++    /* a bulk backlog of one urgency, then an idle stream of the same urgency */
++    for (int i = 0; i < 8; i++) {
++        xqc_test_fair_enqueue(sq, head, &cam[i], &camera);
++    }
++    for (int i = 0; i < 3; i++) {
++        xqc_test_fair_enqueue(sq, head, &st[i], &state);
++    }
++    /* a more urgent class still goes ahead of both */
++    xqc_test_fair_enqueue(sq, head, &ctl, &control);
++
++    xqc_list_for_each(pos, head) {
++        CU_ASSERT_FATAL(n < 12);
++        order[n++] = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++    }
++    CU_ASSERT_EQUAL(n, 12);
++    CU_ASSERT(order[0] == &ctl);
++    /* the idle stream alternates with the backlog instead of waiting behind it */
++    CU_ASSERT(order[1] == &cam[0]); CU_ASSERT(order[2] == &st[0]);
++    CU_ASSERT(order[3] == &cam[1]); CU_ASSERT(order[4] == &st[1]);
++    CU_ASSERT(order[5] == &cam[2]); CU_ASSERT(order[6] == &st[2]);
++    /* each stream keeps its own order */
++    for (int i = 3; i < 8; i++) {
++        CU_ASSERT(order[4 + i] == &cam[i]);
++    }
++
++    /* per-stream unsent count, bounded by the limit */
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_of_stream(sq, 8, 100), 3);
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_of_stream(sq, 4, 5), 5);
++    CU_ASSERT_EQUAL(xqc_send_queue_count_unsent_of_stream(sq, 99, 100), 0);
++
++    for (int i = 0; i < 8; i++) xqc_list_del_init(&cam[i].po_list);
++    for (int i = 0; i < 3; i++) xqc_list_del_init(&st[i].po_list);
++    xqc_list_del_init(&ctl.po_list);
++
++    /* the class has drained (all sent): a stream starting now does not get
++       ahead of one that sent a burst earlier; virtual time never goes back */
++    xqc_stream_t fresh;
++    xqc_packet_out_t fr[2], ca[2];
++    memset(&fresh, 0, sizeof(fresh)); memset(fr, 0, sizeof(fr)); memset(ca, 0, sizeof(ca));
++    fresh.stream_id = 16; fresh.qos_urgency = 4; fresh.qos_valid = 1;
++    xqc_test_fair_enqueue(sq, head, &fr[0], &fresh);
++    xqc_test_fair_enqueue(sq, head, &fr[1], &fresh);
++    xqc_test_fair_enqueue(sq, head, &ca[0], &camera);
++    xqc_test_fair_enqueue(sq, head, &ca[1], &camera);
++    n = 0;
++    xqc_list_for_each(pos, head) {
++        CU_ASSERT_FATAL(n < 12);
++        order[n++] = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++    }
++    CU_ASSERT_EQUAL(n, 4);
++    CU_ASSERT(order[0] == &fr[0]); CU_ASSERT(order[1] == &ca[0]);
++    CU_ASSERT(order[2] == &fr[1]); CU_ASSERT(order[3] == &ca[1]);
++    for (int i = 0; i < 2; i++) {
++        xqc_list_del_init(&fr[i].po_list); xqc_list_del_init(&ca[i].po_list);
++    }
++
++    /* fairness is in bytes: a stream of small messages gets several packets
++       out for each full packet of a bulk stream (100 vs 1032 bytes charged) */
++    xqc_stream_t bulk, small;
++    xqc_packet_out_t bk[3], sm[10];
++    memset(&bulk, 0, sizeof(bulk)); memset(&small, 0, sizeof(small));
++    memset(bk, 0, sizeof(bk)); memset(sm, 0, sizeof(sm));
++    bulk.stream_id = 20; bulk.qos_urgency = 5; bulk.qos_valid = 1;
++    small.stream_id = 24; small.qos_urgency = 5; small.qos_valid = 1;
++    for (int i = 0; i < 3; i++) xqc_test_fair_enqueue(sq, head, &bk[i], &bulk);
++    for (int i = 0; i < 10; i++) xqc_test_fair_enqueue_small(sq, head, &sm[i], &small);
++    n = 0;
++    xqc_list_for_each(pos, head) {
++        if (n < 12) order[n] = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        n++;
++    }
++    CU_ASSERT_EQUAL(n, 13);
++    /* bk[0] (tag 0), then all ten small ones (tags 0..900) before bk[1] (1032) */
++    CU_ASSERT(order[0] == &bk[0]);
++    for (int i = 0; i < 10; i++) CU_ASSERT(order[1 + i] == &sm[i]);
++    CU_ASSERT(order[11] == &bk[1]);
++    for (int i = 0; i < 3; i++) xqc_list_del_init(&bk[i].po_list);
++    for (int i = 0; i < 10; i++) xqc_list_del_init(&sm[i].po_list);
++
++    /* retransmissions keep their start tags: a small stream's lost packet
++       goes ahead of a bulk stream's later retransmissions */
++    xqc_list_head_t *lost = &sq->sndq_lost_packets;
++    xqc_packet_out_t lc[4], ls;
++    memset(lc, 0, sizeof(lc)); memset(&ls, 0, sizeof(ls));
++    for (int i = 0; i < 4; i++) {
++        lc[i].po_qos_valid = 1; lc[i].po_urgency = 4; lc[i].po_qos_tag = 1000 * i;
++        xqc_list_add_tail(&lc[i].po_list, lost);
++        xqc_send_queue_order_by_tag(&lc[i].po_list, lost);
++    }
++    ls.po_qos_valid = 1; ls.po_urgency = 4; ls.po_qos_tag = 1500;
++    xqc_list_add_tail(&ls.po_list, lost);
++    xqc_send_queue_order_by_tag(&ls.po_list, lost);
++    n = 0;
++    xqc_list_for_each(pos, lost) {
++        if (n < 12) order[n] = xqc_list_entry(pos, xqc_packet_out_t, po_list);
++        n++;
++    }
++    CU_ASSERT_EQUAL(n, 5);
++    CU_ASSERT(order[0] == &lc[0]); CU_ASSERT(order[1] == &lc[1]);
++    CU_ASSERT(order[2] == &ls);    CU_ASSERT(order[3] == &lc[2]);
++    for (int i = 0; i < 4; i++) xqc_list_del_init(&lc[i].po_list);
++    xqc_list_del_init(&ls.po_list);
++    xqc_engine_destroy(conn->engine);
++}
++
++
++/*
++ * New data waits for a more urgent resend on the same path (the mirror of
++ * the resend bound): the bound is the most urgent waiting resend, and within
++ * its urgency the smallest fair tag; every resend is looked at, because the
++ * path buffer is not in rank order.
++ */
++void
++xqc_test_send_ctl_new_data_bound(void)
++{
++    xqc_connection_t *conn = test_engine_connect();
++    CU_ASSERT_FATAL(conn != NULL);
++    xqc_path_ctx_t *path = conn->conn_initial_path;
++    xqc_list_head_t *retrans = &path->path_schedule_buf[XQC_SEND_TYPE_RETRANS];
++    xqc_packet_out_t ack = {0}, camera = {0}, state_late = {0}, state = {0};
++    xqc_packet_out_t new_state = {0}, new_camera = {0}, new_ack = {0};
++    uint8_t urgency;
++    uint64_t tag;
++
++    ack.po_qos_valid = 0;
++    camera.po_qos_valid = 1; camera.po_urgency = 5; camera.po_qos_fair = 1; camera.po_qos_tag = 10;
++    state_late.po_qos_valid = 1; state_late.po_urgency = 3; state_late.po_qos_fair = 1;
++    state_late.po_qos_tag = 900;
++    state.po_qos_valid = 1; state.po_urgency = 3; state.po_qos_fair = 1; state.po_qos_tag = 400;
++    /* not in rank order: the camera resend was scheduled first */
++    xqc_list_add_tail(&ack.po_list, retrans);
++    xqc_list_add_tail(&camera.po_list, retrans);
++    xqc_list_add_tail(&state_late.po_list, retrans);
++    xqc_list_add_tail(&state.po_list, retrans);
++
++    /* only while the engine runs the ordered rounds, and only for new data */
++    xqc_path_new_data_bound(conn, path, XQC_SEND_TYPE_NORMAL, &urgency, &tag);
++    CU_ASSERT_EQUAL(urgency, UINT8_MAX); CU_ASSERT_EQUAL(tag, UINT64_MAX);
++    conn->new_data_bounded = 1;
++    xqc_path_new_data_bound(conn, path, XQC_SEND_TYPE_RETRANS, &urgency, &tag);
++    CU_ASSERT_EQUAL(urgency, UINT8_MAX);
++    xqc_path_new_data_bound(conn, path, XQC_SEND_TYPE_NORMAL, &urgency, &tag);
++    CU_ASSERT_EQUAL(urgency, 3); CU_ASSERT_EQUAL(tag, 400);
++    xqc_path_new_data_bound(conn, path, XQC_SEND_TYPE_NORMAL_HIGH_PRI, &urgency, &tag);
++    CU_ASSERT_EQUAL(urgency, 3); CU_ASSERT_EQUAL(tag, 400);
++
++    /* camera new data waits for the state resend; newer state data too;
++       older state data and unclassified packets do not */
++    new_camera.po_qos_valid = 1; new_camera.po_urgency = 5; new_camera.po_qos_fair = 1;
++    new_state.po_qos_valid = 1; new_state.po_urgency = 3; new_state.po_qos_fair = 1;
++    CU_ASSERT(xqc_path_send_deferred(&new_camera, urgency, tag));
++    new_state.po_qos_tag = 401;
++    CU_ASSERT(xqc_path_send_deferred(&new_state, urgency, tag));
++    new_state.po_qos_tag = 400;     /* equal ranks: no side waits */
++    CU_ASSERT(!xqc_path_send_deferred(&new_state, urgency, tag));
++    new_state.po_qos_tag = 100;
++    CU_ASSERT(!xqc_path_send_deferred(&new_state, urgency, tag));
++    CU_ASSERT(!xqc_path_send_deferred(&new_ack, urgency, tag));
++
++    /* the two bounds never defer both sides: the resend bound taken from
++       that state packet lets the state resend (tag 400) go */
++    CU_ASSERT(!xqc_path_send_deferred(&state, 3, 400));
++    conn->new_data_bounded = 0;
++
++    xqc_list_del_init(&ack.po_list);
++    xqc_list_del_init(&camera.po_list);
++    xqc_list_del_init(&state_late.po_list);
++    xqc_list_del_init(&state.po_list);
++    xqc_engine_destroy(conn->engine);
++}
++
++
++/*
++ * A queue that is not in urgency order (a failed path's packets go back to
++ * the head unsorted): a less urgent packet ahead of the class must not make
++ * the class look drained, which moved the virtual time to the largest finish
++ * tag and put an idle stream behind the whole bulk backlog.
++ */
++void
++xqc_test_send_queue_fair_vtime_unsorted(void)
++{
++    xqc_connection_t *conn = test_engine_connect();
++    CU_ASSERT_FATAL(conn != NULL);
++    xqc_send_queue_t *sq = conn->conn_send_queue;
++    xqc_list_head_t *head = &sq->sndq_send_packets;
++    xqc_stream_t bulk, idle, camera;
++    xqc_packet_out_t bk[6], id, cam;
++    memset(&bulk, 0, sizeof(bulk)); memset(&idle, 0, sizeof(idle));
++    memset(&camera, 0, sizeof(camera));
++    memset(bk, 0, sizeof(bk)); memset(&id, 0, sizeof(id)); memset(&cam, 0, sizeof(cam));
++    bulk.stream_id = 4; bulk.qos_urgency = 3; bulk.qos_valid = 1;
++    idle.stream_id = 8; idle.qos_urgency = 3; idle.qos_valid = 1;
++    camera.stream_id = 12; camera.qos_urgency = 5; camera.qos_valid = 1;
++
++    for (int i = 0; i < 6; i++) {
++        xqc_test_fair_enqueue(sq, head, &bk[i], &bulk);
++    }
++    uint64_t oldest = bk[0].po_qos_tag;
++    /* a camera packet put back at the head, ahead of the urgency-3 class */
++    cam.po_qos_valid = 1; cam.po_urgency = 5; cam.po_qos_fair = 1; cam.po_qos_sid = 12;
++    xqc_list_add(&cam.po_list, head);
++
++    xqc_test_fair_enqueue(sq, head, &id, &idle);
++    /* the idle stream starts at the oldest queued tag of its class ... */
++    CU_ASSERT_EQUAL(id.po_qos_tag, oldest);
++    CU_ASSERT(id.po_qos_tag < bk[5].po_qos_tag);
++    /* ... so it goes right after the bulk stream's first packet */
++    CU_ASSERT(id.po_list.prev == &bk[0].po_list);
++
++    xqc_list_del_init(&cam.po_list);
++    xqc_list_del_init(&id.po_list);
++    for (int i = 0; i < 6; i++) xqc_list_del_init(&bk[i].po_list);
++    xqc_engine_destroy(conn->engine);
++}
++
++/* A classified stream's packet is ordered ahead of a less urgent backlog,
++ * so it is not the tail of the queue; the stream's next small write (the
++ * payload after an HTTP/3 DATA frame header) must still go into it instead
++ * of taking a packet of its own. */
++static void
++xqc_test_fill_stream_frame(xqc_packet_out_t *po, xqc_stream_t *st, unsigned size)
++{
++    po->po_stream_frames[po->po_stream_frames_idx].ps_stream_id = st->stream_id;
++    po->po_stream_frames_idx++;
++    po->po_frame_types |= XQC_FRAME_BIT_STREAM;
++    po->po_used_size += size;
++}
++
++void
++xqc_test_send_queue_reuse_stream_packet_in_band(void)
++{
++    xqc_connection_t *conn = test_engine_connect();
++    CU_ASSERT_FATAL(conn != NULL);
++    xqc_send_queue_t *sq = conn->conn_send_queue;
++    xqc_stream_t camera, pose, other;
++    xqc_packet_out_t *cam[3], *p1, *p2, *p3, *o1, *full;
++    memset(&camera, 0, sizeof(camera)); memset(&pose, 0, sizeof(pose));
++    memset(&other, 0, sizeof(other));
++    camera.stream_id = 4; camera.qos_urgency = 4; camera.qos_valid = 1;
++    pose.stream_id = 8; pose.qos_urgency = 3; pose.qos_valid = 1;
++    other.stream_id = 12; other.qos_urgency = 3; other.qos_valid = 1;
++
++    for (int i = 0; i < 3; i++) {
++        cam[i] = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &camera);
++        CU_ASSERT_FATAL(cam[i] != NULL);
++        CU_ASSERT(i == 0 || cam[i] != cam[i - 1]);
++        xqc_test_fill_stream_frame(cam[i], &camera, cam[i]->po_buf_size - 20);
++    }
++    /* the DATA frame header: a new packet, ahead of the camera backlog */
++    p1 = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose);
++    CU_ASSERT_FATAL(p1 != NULL);
++    CU_ASSERT(xqc_list_entry(sq->sndq_send_packets.next, xqc_packet_out_t, po_list) == p1);
++    xqc_test_fill_stream_frame(p1, &pose, 40);
++    /* its payload goes into the same packet although it is not the tail */
++    p2 = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose);
++    CU_ASSERT(p2 == p1);
++    xqc_test_fill_stream_frame(p1, &pose, 300);
++
++    /* a packet of another stream of the band after it does not stop the
++     * pose stream from filling its own last packet */
++    o1 = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &other);
++    CU_ASSERT_FATAL(o1 != NULL);
++    CU_ASSERT(o1 != p1);
++    xqc_test_fill_stream_frame(o1, &other, 100);
++    p3 = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose);
++    CU_ASSERT(p3 == p1);
++
++    /* a full packet is not reused */
++    p1->po_used_size = p1->po_buf_size - 10;
++    full = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose);
++    CU_ASSERT_FATAL(full != NULL);
++    CU_ASSERT(full != p1 && full != o1);
++    xqc_test_fill_stream_frame(full, &pose, 40);
++    /* the stream's newer packet is the one reused, never the older one */
++    p1->po_used_size = 100;
++    CU_ASSERT(xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose) == full);
++
++    /* a packet in flight is not reused */
++    full->po_flag |= XQC_POF_IN_FLIGHT;
++    p3 = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose);
++    CU_ASSERT(p3 != full && p3 != p1);
++    full->po_flag &= ~XQC_POF_IN_FLIGHT;
++
++    /* an unclassified packet (an ACK, flow control) queued between camera
++     * packets stops the ordering: the next pose packet stays behind the
++     * camera packets ahead of it, and its payload must still join it */
++    {
++        xqc_stream_t pose2;
++        xqc_packet_out_t *cam_a, *unclassified, *cam_b, *h;
++        memset(&pose2, 0, sizeof(pose2));
++        pose2.stream_id = 16; pose2.qos_urgency = 3; pose2.qos_valid = 1;
++        cam_a = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &camera);
++        CU_ASSERT_FATAL(cam_a != NULL);
++        xqc_test_fill_stream_frame(cam_a, &camera, cam_a->po_buf_size - 20);
++        unclassified = xqc_packet_out_get_and_insert_send(sq, XQC_PTYPE_SHORT_HEADER);
++        CU_ASSERT_FATAL(unclassified != NULL);
++        unclassified->po_used_size = unclassified->po_buf_size - 10;
++        cam_b = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &camera);
++        CU_ASSERT_FATAL(cam_b != NULL);
++        xqc_test_fill_stream_frame(cam_b, &camera, cam_b->po_buf_size - 20);
++        h = xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose2);
++        CU_ASSERT_FATAL(h != NULL);
++        /* behind the unclassified packet, ahead of cam_b */
++        CU_ASSERT(h->po_list.prev == &unclassified->po_list);
++        CU_ASSERT(h->po_list.next == &cam_b->po_list);
++        xqc_test_fill_stream_frame(h, &pose2, 40);
++        CU_ASSERT(xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &pose2) == h);
++    }
++
++    /* the camera stream still fills its tail packet */
++    {
++        xqc_packet_out_t *tail = xqc_list_entry(sq->sndq_send_packets.prev, xqc_packet_out_t, po_list);
++        tail->po_used_size = 100;
++        CU_ASSERT(xqc_send_queue_get_packet_out_for_stream(sq, 50, XQC_PTYPE_SHORT_HEADER, &camera) == tail);
++    }
++
++    xqc_engine_destroy(conn->engine);
++}
 diff --git a/tests/unittest/xqc_send_ctl_test.h b/tests/unittest/xqc_send_ctl_test.h
-index 9497283..dd2bca3 100644
+index 9497283..8e20063 100644
 --- a/tests/unittest/xqc_send_ctl_test.h
 +++ b/tests/unittest/xqc_send_ctl_test.h
-@@ -37,6 +37,7 @@ void xqc_test_send_ctl_update_rtt_rejects_below_min_rtt(void);
+@@ -37,6 +37,13 @@ void xqc_test_send_ctl_update_rtt_rejects_below_min_rtt(void);
   * RFC 9002 Section 6.1.2 recommends a 1 ms timer granularity. Verify that
   * time-threshold loss detection fires at that boundary, but not before it.
   */
 +void xqc_test_send_ctl_loss_per_queue_class(void);
++void xqc_test_send_ctl_retrans_urgency_bound(void);
++void xqc_test_send_ctl_new_data_bound(void);
++void xqc_test_send_queue_fair_vtime_unsorted(void);
++void xqc_test_send_queue_unsent_upto_urgency(void);
++void xqc_test_send_queue_fair_within_urgency(void);
++void xqc_test_send_queue_reuse_stream_packet_in_band(void);
  void xqc_test_send_ctl_granularity_marks_at_boundary(void);
  void xqc_test_send_ctl_granularity_defers_before_boundary(void);
  

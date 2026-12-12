@@ -684,3 +684,44 @@ def test_missing_class_lane_rebuilds_transport_without_duplicates(monkeypatch):
     assert retries == []
     assert publications[-1]["state"] == "WAN_PEER_TRANSPORT_REBUILT"
     assert publications[-1]["scheduled_links"] == 3
+
+
+def test_generation_change_rebuilds_peer_when_missing_lane_has_no_transport(monkeypatch):
+    # After the per-trial VPN restart the peer came back with only its 28000
+    # lane.  Closing "the transport owning 28001" finds nothing (count 0); the
+    # monitor must rebuild the peer transport instead of retrying the same
+    # class reconnect forever.
+    observations = iter([generation_status("process-1"), generation_status("process-1"),
+                         generation_status("process-2"), generation_status("process-2"),
+                         generation_status("process-2"), generation_status("process-2")])
+    lanes = {("tcp", port) for port in range(28000, 28004)}
+    rebuilds = []
+    publications = []
+    monkeypatch.setattr("multipath.launcher._request",
+                        lambda *_args, **_kwargs: next(observations))
+    monkeypatch.setattr("multipath.launcher._published_path_count", lambda: None)
+    monkeypatch.setattr("multipath.launcher._expected_wan_endpoints", lambda _manifest: lanes)
+    monkeypatch.setattr("multipath.launcher._inventory_wan_endpoints",
+                        lambda _path: frozenset({("tcp", 28000), ("tcp", 40000)}))
+    def no_owner(_path, _port):
+        raise RuntimeError("Router has no matching WAN class transport to reconnect yet")
+    monkeypatch.setattr("multipath.launcher._reconnect_class", no_owner)
+    monkeypatch.setattr("multipath.launcher._reconnect_wan",
+                        lambda path: rebuilds.append(path) or 4)
+    monkeypatch.setattr("multipath.launcher._update_recovery_publication",
+                        lambda _directory, value: publications.append(value))
+    class Router:
+        pid = 42
+        @staticmethod
+        def poll(): return None
+    class Stop:
+        calls = 0
+        def wait(self, _seconds):
+            self.calls += 1
+            return self.calls > 6
+    data = {"omr": {"control_socket": "/omr.sock"}, "node": {"id": "a"}}
+    manifest = {"fingerprint": "f", "router_environment": {
+        "RMW_MULTIPATH_ROUTER_CONTROL_SOCKET": "/router.control"}}
+    _recovery_monitor(data, manifest, Router(), Stop())
+    assert rebuilds == ["/router.control"]
+    assert publications[-1]["state"] == "VPN_PROCESS_PEER_TRANSPORT_REBUILT"

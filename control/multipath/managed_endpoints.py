@@ -5,6 +5,7 @@ this inventory nor a successful HTTPS probe proves a native VPN data path.
 """
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -74,15 +75,28 @@ def advertised(interfaces, sources=SOURCES, routed_endpoints=()):
 
 
 def remote_candidates(manifest, physical_id, now=None):
-    """Validate a bounded inventory from the already authenticated TLS peer."""
+    """Validate a bounded inventory from the already authenticated TLS peer.
+
+    The endpoint times are stamped with the peer's clock.  They are compared
+    with the manifest's own acquired_at (same clock) rather than with ours, so
+    a clock offset between the two hosts cannot make a fresh endpoint look
+    "from the future" or stale.  The accepted rows are returned in our clock:
+    acquired_at = now - age, expires_at = now + remaining lease.  Manifests
+    without a usable acquired_at fall back to our own clock."""
     now = time.time() if now is None else now
+    reference = manifest.get('acquired_at')
+    if (not isinstance(reference, (int, float)) or isinstance(reference, bool)
+            or not math.isfinite(reference)):
+        reference = now
     result = []
     for row in manifest.get('managed_endpoints', [])[:64]:
         try:
             providers = {p for _, p in SOURCES} | {'omr_routed_server'}
             if row['physical_id'] != physical_id or row['provider'] not in providers:
                 continue
-            if (not 0 <= now-row['acquired_at'] <= 10 or not now < row['expires_at'] <=
+            age = reference-row['acquired_at']
+            remaining = row['expires_at']-reference
+            if (not 0 <= age <= 10 or not 0 < remaining or not row['expires_at'] <=
                     row['acquired_at']+MANAGED_ENDPOINT_LEASE_SECONDS):
                 continue
             address = ipaddress.IPv4Address(row['address'])
@@ -95,8 +109,8 @@ def remote_candidates(manifest, physical_id, now=None):
             for key in ('interface', 'parent_interface'):
                 if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', row[key]):
                     raise ValueError('invalid managed interface name')
-            result.append({key: row[key] for key in ('provider', 'address', 'interface',
-                'parent_interface', 'physical_id', 'acquired_at', 'expires_at')})
+            result.append(dict({key: row[key] for key in ('provider', 'address', 'interface',
+                'parent_interface', 'physical_id')}, acquired_at=now-age, expires_at=now+remaining))
         except (ValueError, KeyError, TypeError):
             continue
     return result

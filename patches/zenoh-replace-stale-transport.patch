@@ -1,0 +1,83 @@
+--- a/io/zenoh-transport/src/unicast/manager.rs	2026-12-08 14:31:00.162232876 +0900
++++ b/io/zenoh-transport/src/unicast/manager.rs	2026-12-11 01:59:49.373172677 +0900
+@@ -29,7 +29,7 @@
+ use zenoh_crypto::PseudoRng;
+ use zenoh_link::*;
+ use zenoh_protocol::{
+-    core::{parameters, Reliability, ZenohIdProto},
++    core::{parameters, Priority, Reliability, ZenohIdProto},
+     transport::{close, TransportSn},
+ };
+ use zenoh_result::{bail, zerror, ZResult};
+@@ -787,6 +787,17 @@
+         Ok(t)
+     }
+ 
++    /// rmw_multipath: a reliable WAN link with an explicit priority range that
++    /// includes Control.  Local links without a range keep upstream behavior.
++    fn opens_new_peer_transport(link: &LinkUnicastWithOpenAck) -> bool {
++        let link = link.link.link();
++        link.reliability != Some(Reliability::BestEffort)
++            && link
++                .priorities
++                .as_ref()
++                .is_some_and(|range| range.contains(&Priority::Control))
++    }
++
+     pub(super) async fn init_transport_unicast(
+         &self,
+         config: TransportConfigUnicast,
+@@ -798,6 +809,53 @@
+         let init_result = {
+             let guard = zasynclock!(self.state.unicast.transports);
+             match guard.get(&config.zid) {
++                Some(transport) if Self::opens_new_peer_transport(&link) => {
++                    // rmw_multipath: the opener establishes the link carrying
++                    // the Control priority first and rebuilds the whole peer
++                    // transport whenever it loses that link, so a new control
++                    // link means the peer has started a new transport.  The
++                    // initial SN is the same for every attempt and cannot tell
++                    // a new transport from an added link.  When an old link of
++                    // the peer is still alive here (for example a bulk class
++                    // lane whose close is queued behind its backlog), joining
++                    // the new link to the old transport keeps this side's
++                    // routing state (link-state mappings, declarations) while
++                    // the peer starts from scratch: link-state messages are
++                    // then rejected for unknown mappings and nothing is routed
++                    // until a Router restarts.  Replace the stale transport.
++                    let transport = transport.clone();
++                    drop(guard);
++                    tracing::warn!(
++                        "Peer {} opened a new control link: closing its stale transport",
++                        config.zid
++                    );
++                    let _ = transport.close(close::reason::GENERIC).await;
++                    let guard = zasynclock!(self.state.unicast.transports);
++                    match guard.get(&config.zid) {
++                        Some(transport) => {
++                            let transport = transport.clone();
++                            drop(guard);
++                            self.init_existing_transport_unicast(
++                                config,
++                                link,
++                                other_initial_sn,
++                                other_lease,
++                                transport,
++                            )
++                            .await
++                        }
++                        None => {
++                            self.init_new_transport_unicast(
++                                config,
++                                link,
++                                other_initial_sn,
++                                other_lease,
++                                guard,
++                            )
++                            .await
++                        }
++                    }
++                }
+                 Some(transport) => {
+                     let transport = transport.clone();
+                     drop(guard);

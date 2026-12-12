@@ -30,6 +30,12 @@ URI = 'urn:rmw-multipath:peer:'
 # successful proof across two such cycles.  Carrier loss is still removed by
 # the live L2 inventory, so this lease does not delay local unplug handling.
 AUTHENTICATED_PATH_LEASE_SECONDS = 30
+# Path proofs are network control traffic (CS6).  At the default DSCP 0 they
+# queue behind application classes on a saturated path, time out (1 s) and
+# let the lease of a path that carries traffic expire, which withdraws the
+# path from the transports and admission.  Accepted connections inherit the
+# listening socket's TOS.
+CONTROL_TOS = 48 << 2
 
 
 def peer_zid(identifier):
@@ -234,6 +240,7 @@ class Discovery:
                 # this with a weak-host-model wildcard proof.
                 self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,
                     self.physical_interface.encode()+b'\0')
+                self.socket.setsockopt(socket.IPPROTO_IP,socket.IP_TOS,CONTROL_TOS)
                 super().server_bind()
             def get_request(self):
                 connection, address = super().get_request()
@@ -261,6 +268,7 @@ class Discovery:
         connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         connection.settimeout(self.settings.get('probe_timeout_seconds', 1))
         connection.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,interface['interface'].encode()+b'\0')
+        connection.setsockopt(socket.IPPROTO_IP,socket.IP_TOS,CONTROL_TOS)
         connection.bind((interface['address'], 0))
         try:
             connection.connect((address, port))

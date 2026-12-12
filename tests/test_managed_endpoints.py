@@ -55,3 +55,34 @@ def test_root_enrolled_public_endpoint_is_certificate_manifest_candidate():
                                     'physical-public', time.time())
     assert not module.advertised(interfaces, [],
         [dict(interface='wan0', address='192.168.1.2')])
+
+
+def test_peer_clock_offset_does_not_reject_fresh_endpoints():
+    # The peer stamps its endpoints and its manifest with its own clock.  A
+    # robot whose clock is 0.6 s behind used to see a just-written endpoint as
+    # "from the future" and drop the path for one discovery cycle.
+    now = time.time()
+    for offset in (0.6, -0.6, 30.0, -30.0):
+        peer_now = now+offset
+        row = dict(provider='omr_server_namespace', address='169.254.2.3', interface='mpabc',
+            parent_interface='eth0', physical_id='a', acquired_at=peer_now-0.1,
+            expires_at=peer_now-0.1+30)
+        manifest = dict(acquired_at=peer_now, managed_endpoints=[row])
+        result = module.remote_candidates(manifest, 'a', now)
+        assert len(result) == 1, offset
+        assert abs(result[0]['acquired_at']-(now-0.1)) < 1e-6
+        assert abs(result[0]['expires_at']-(now+29.9)) < 1e-6
+        # Staleness and lease limits still hold in the peer's own clock.
+        stale = dict(row, acquired_at=peer_now-11, expires_at=peer_now+19)
+        assert not module.remote_candidates(dict(manifest, managed_endpoints=[stale]), 'a', now)
+        future = dict(row, acquired_at=peer_now+1, expires_at=peer_now+31)
+        assert not module.remote_candidates(dict(manifest, managed_endpoints=[future]), 'a', now)
+        expired = dict(row, acquired_at=peer_now-10, expires_at=peer_now)
+        assert not module.remote_candidates(dict(manifest, managed_endpoints=[expired]), 'a', now)
+        long = dict(row, expires_at=row['acquired_at']+31)
+        assert not module.remote_candidates(dict(manifest, managed_endpoints=[long]), 'a', now)
+    # A manifest without a usable time falls back to the local clock.
+    for bad in (None, 'x', float('nan'), True):
+        row = dict(provider='omr_server_namespace', address='169.254.2.3', interface='mpabc',
+            parent_interface='eth0', physical_id='a', acquired_at=now+5, expires_at=now+20)
+        assert not module.remote_candidates(dict(acquired_at=bad, managed_endpoints=[row]), 'a', now)

@@ -401,6 +401,30 @@ def _missing_wan_endpoints(router, manifest, control_socket=None):
     return _expected_wan_endpoints(manifest) - observed
 
 
+def _repair_missing_lane(control_socket, missing):
+    """Re-open the lowest missing class lane; return (links, outcome).
+
+    The Router can only close a transport that owns the port.  When the peer
+    came back with some lanes but none owning the missing port (for example
+    only 28000 after a VPN restart), retrying the class close can never
+    succeed: rebuild the peer transport so every lane is re-opened exactly
+    once, or restart the connectors when no lane exists at all.
+    """
+    port = sorted(missing, key=lambda item: (item[1], item[0]))[0][1]
+    try:
+        return _reconnect_class(control_socket, port), "CLASS_RECONNECTED"
+    except RuntimeError as error:
+        if "no matching WAN class transport" not in str(error):
+            raise
+    try:
+        other_lanes = _inventory_wan_endpoints(control_socket)
+    except (OSError, RuntimeError, ValueError):
+        other_lanes = frozenset()
+    if other_lanes:
+        return _reconnect_wan(control_socket), "PEER_TRANSPORT_REBUILT"
+    return _retry_wan_endpoints(control_socket), "ENDPOINTS_RETRIED"
+
+
 def _update_recovery_publication(directory, value):
     path = directory.parent / "default.json"
     try:
@@ -582,9 +606,8 @@ def _recovery_monitor(data, manifest, router, stop_event, network_applied=True):
                             links = 0
                             state = "VPN_SERVER_LINKS_PRESERVED"
                         elif missing:
-                            port = sorted(missing, key=lambda item: (item[1], item[0]))[0][1]
-                            links = _reconnect_class(control_socket, port)
-                            state = "VPN_SERVER_CLASS_RECONNECTED"
+                            links, outcome = _repair_missing_lane(control_socket, missing)
+                            state = "VPN_SERVER_" + outcome
                         else:
                             links = _reconnect_wan(control_socket)
                             state = "VPN_SERVER_LINKS_RECONNECTED"
@@ -657,9 +680,8 @@ def _recovery_monitor(data, manifest, router, stop_event, network_applied=True):
                             state = ("VPN_TUNNEL_LINKS_PRESERVED" if recovered_absent_tunnel else
                                      "VPN_PROCESS_LINKS_PRESERVED")
                         elif missing:
-                            port = sorted(missing, key=lambda item: (item[1], item[0]))[0][1]
-                            links = _reconnect_class(control_socket, port)
-                            state = "VPN_PROCESS_CLASS_RECONNECTED"
+                            links, outcome = _repair_missing_lane(control_socket, missing)
+                            state = "VPN_PROCESS_" + outcome
                         else:
                             links = _reconnect_wan(control_socket)
                             state = "VPN_PROCESS_LINKS_RECONNECTED"
@@ -707,27 +729,9 @@ def _recovery_monitor(data, manifest, router, stop_event, network_applied=True):
                             # missing class port so the owning peer transport
                             # and its declaration state are rebuilt together.
                             missing_port = sorted(missing, key=lambda item: (item[1], item[0]))[0][1]
-                            try:
-                                links = _reconnect_class(control_socket, missing_port)
-                                state = "WAN_CLASS_LINKS_RECONNECTED"
-                            except RuntimeError as error:
-                                if "no matching WAN class transport" not in str(error):
-                                    raise
-                                try:
-                                    other_lanes = _inventory_wan_endpoints(control_socket)
-                                except (OSError, RuntimeError, ValueError):
-                                    other_lanes = frozenset()
-                                if other_lanes:
-                                    # Other class lanes of the same peer are
-                                    # still up.  Retrying every connector
-                                    # would add duplicates of those lanes;
-                                    # rebuild the peer transport instead so
-                                    # every lane is re-opened exactly once.
-                                    links = _reconnect_wan(control_socket)
-                                    state = "WAN_PEER_TRANSPORT_REBUILT"
-                                else:
-                                    links = _retry_wan_endpoints(control_socket)
-                                    state = "WAN_ENDPOINTS_RETRIED"
+                            links, outcome = _repair_missing_lane(control_socket, missing)
+                            state = {"CLASS_RECONNECTED": "WAN_CLASS_LINKS_RECONNECTED"}.get(
+                                outcome, "WAN_" + outcome)
                             last_link_reconnect = time.monotonic()
                             link_grace_until = last_link_reconnect + 10
                             missing_link_samples = 0
