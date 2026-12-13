@@ -1,0 +1,34 @@
+diff --git a/src/mqvpn_conn_settings.c b/src/mqvpn_conn_settings.c
+index 3d7b035c..de224c2d 100644
+--- a/src/mqvpn_conn_settings.c
++++ b/src/mqvpn_conn_settings.c
+@@ -160,7 +160,15 @@ mqvpn_build_conn_settings(const mqvpn_conn_settings_input_t *in, xqc_conn_settin
+      * down to ~18 ms); download there was within its run-to-run spread.
+      * 256 cut the ping further but lost 13-46% of the shaped throughput.
+      * These were measured before mp0rta/xquic#85 changed how a multipath
+-     * path is marked app-limited, and have not been re-measured since. */
++     * path is marked app-limited, and have not been re-measured since.
++     *
++     * rmw_multipath: 128 packets (~150 KB), about one 40 ms round of the
++     * three 10 Mbit/s paths it runs on.  The Hybrid TCP lane terminates the
++     * application's TCP locally, so this cap is the only backpressure the
++     * application sees: with 1024 a drop-on-congestion publisher (Zenoh
++     * congestion_control drop) queued ~1.4 MB here instead of dropping, and
++     * 172 KB camera frames arrived ~1.1 s late (A2, 2026-12-12) at the same
++     * delivered rate. */
+     out->max_stream_unsent_packets = MQVPN_STREAM_UNSENT_PACKETS;
+ 
+     /* DscpPriority marks each packet of a path with its class's DSCP, so a
+diff --git a/src/mqvpn_conn_settings.h b/src/mqvpn_conn_settings.h
+index 0552ed91..464762c8 100644
+--- a/src/mqvpn_conn_settings.h
++++ b/src/mqvpn_conn_settings.h
+@@ -18,7 +18,7 @@
+ /* Packets a connection may hold framed but unsent before a stream write
+  * gets -XQC_EAGAIN (xqc_conn_settings_t.max_stream_unsent_packets);
+  * mqvpn_conn_settings.c explains the number. */
+-#define MQVPN_STREAM_UNSENT_PACKETS 1024
++#define MQVPN_STREAM_UNSENT_PACKETS 128
+ 
+ /* Caller-driven inputs. The bools are parameterised (not a single
+  * `is_server` flag) so each call site documents its intent. */

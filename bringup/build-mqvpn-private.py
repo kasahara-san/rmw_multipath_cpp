@@ -41,7 +41,7 @@ def main():
                 clone_cache(cache/name,destination/name,header.split()[2].decode())
     stamp=source/'.multipath-source.json'
     patches={n:hashlib.sha256((ROOT/'patches'/n).read_bytes()).hexdigest()
-             for n in ('mqvpn-omr-qos-paths.patch','mqvpn-linux-reconnect-recovery.patch','mqvpn-linux-dynamic-admission.patch','xquic-omr-qos.patch')}
+             for n in ('mqvpn-omr-qos-paths.patch','mqvpn-linux-reconnect-recovery.patch','mqvpn-linux-dynamic-admission.patch','mqvpn-stream-unsent-bound.patch','xquic-omr-qos.patch')}
     expected=dict(base=PIN,xquic=XQUIC,boringssl=BORINGSSL,patches=patches)
     if source.exists():
         if not stamp.exists() or json.loads(stamp.read_text())!=expected:
@@ -62,6 +62,8 @@ def main():
         run(['git','apply',ROOT/'patches/mqvpn-linux-reconnect-recovery.patch'],source)
         run(['git','apply','--check',ROOT/'patches/mqvpn-linux-dynamic-admission.patch'],source)
         run(['git','apply',ROOT/'patches/mqvpn-linux-dynamic-admission.patch'],source)
+        run(['git','apply','--check',ROOT/'patches/mqvpn-stream-unsent-bound.patch'],source)
+        run(['git','apply',ROOT/'patches/mqvpn-stream-unsent-bound.patch'],source)
         run(['git','apply','--check',ROOT/'patches/xquic-omr-qos.patch'],xqc)
         run(['git','apply',ROOT/'patches/xquic-omr-qos.patch'],xqc)
         stamp.write_text(json.dumps(expected,indent=2)+'\n')

@@ -9,8 +9,16 @@ start_service() {
         procd_open_instance "$identifier"
         # shadowsocks-rust takes the 6-bit DSCP and shifts it into IP_TOS
         # itself; passing the TOS byte (dscp << 2) put DSCP 46 on the wire as 56.
+        # Bounded buffers keep the class's backpressure at the Router, whose
+        # drop congestion control can then discard stale samples.  With the
+        # OMR autotuning maximum (~90 MB) the inbound socket held 2.7 MB and
+        # the MPTCP subflows 0.75 MB each for one camera class, ~4 s of
+        # queue at the same delivered rate (A2, 2026-12-12).  The inbound
+        # hop is local; 64 KiB (doubled by Linux) on the MPTCP socket covers
+        # one round of the paths (30 Mbit/s at ~35 ms).
         procd_set_param command /usr/bin/sslocal -c "/etc/multipath/class-proxies/$identifier.json" \
-            --tcp-multipath --outbound-dscp "$dscp"
+            --tcp-multipath --outbound-dscp "$dscp" \
+            --inbound-recv-buffer-size 65536 --outbound-send-buffer-size 65536
         procd_set_param file "/etc/multipath/class-proxies/$identifier.json"
         # A changed common kernel selector must establish new proxy sockets;
         # existing MPTCP sockets can retain the old congestion controller.

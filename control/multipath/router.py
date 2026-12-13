@@ -63,11 +63,25 @@ def _classes_for_peer(data, peer_id):
     return peer_classes(data, peer_id)
 
 
+# Send buffer of a class TCP lane.  The lane's next hop is always the local
+# OMR proxy (sslocal for MPTCP, MQVPN's Hybrid TCP lane for MPQUIC), a sub-ms
+# hop, so its own bandwidth-delay product is tiny; the kernel's autotuning
+# nevertheless grew the buffer to ~2.4 MB.  Zenoh's drop congestion control
+# only discards a sample once a write blocks, so every byte queued below it
+# becomes latency instead: 172 KB camera frames arrived ~4 s late on MPTCP at
+# the same delivered rate (A2, 2026-12-12).  Linux doubles the value.
+LANE_SEND_BUFFER = 65536
+
+# Zenoh's default transport lease (transport.link.tx.lease).
+LEASE_MS = 60000
+
+
 def _endpoint(protocol, address, port, priority, reliable, dscp, *, control=False):
     host = f"[{address}]" if ":" in address and not address.startswith("[") else address
     priority_range = f"0-{priority}" if control else str(priority)
+    buffer = f";so_sndbuf={LANE_SEND_BUFFER}" if protocol == "tcp" else ""
     return (f"{protocol}/{host}:{port}?prio={priority_range};rel={int(reliable)}"
-            f"#dscp=0x{dscp << 2:02x}")
+            f"#dscp=0x{dscp << 2:02x}{buffer}")
 
 
 def _wan_endpoints(data):
@@ -329,13 +343,17 @@ def generate(data, directory):
             # WAN transport is rebuilt and the declarations go out of step.
             # One every 10 s tolerates five consecutive losses.
             # Drop congestion control: a message that cannot be queued within
-            # wait_before_drop is discarded whole.  A fragmented message that
-            # has started (an image is ~170 batches of 1 KB) gets up to 1 s to
-            # finish; the upstream 50 ms cut most large messages partway on a
-            # few-Mbit/s path, wasting the fragments already sent.
+            # wait_before_drop is discarded whole, at admission.  A fragmented
+            # message that has started (an image is ~170 batches of 1 KB) is
+            # finished: cutting it partway discards every fragment already on
+            # the wire.  With the class lanes' bounded buffers a 172 KB image
+            # takes 3-4 s at 0.5 Mbit/s per path, and the former 1 s limit cut
+            # nearly all of them (2.3 MB sent, 0.7 MB delivered, B2 2026-12-12).
+            # The remaining bound is the lease: a link stuck that long is dead.
             "link": {"tx": {"batch_size": 1024, "keep_alive": 6, "queue": {
                 "size": queue_sizes, "batching": {"enabled": False},
-                "congestion_control": {"drop": {"max_wait_before_drop_fragments": 1000000}}}}},
+                "congestion_control": {"drop": {
+                    "max_wait_before_drop_fragments": LEASE_MS * 1000}}}}},
         },
     }
     session_patch = {

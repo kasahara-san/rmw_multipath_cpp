@@ -61,6 +61,38 @@ def test_omr_application_addresses_are_used_for_host_zenoh_endpoints(tmp_path):
     assert subjects["letnote-robot"]["interfaces"] == ["br-rmw-omrs"]
 
 
+def test_class_tcp_lanes_bound_their_send_buffer(tmp_path):
+    # The lane's next hop is the local OMR proxy: an autotuned send buffer
+    # hides the bottleneck from Zenoh's drop congestion control.
+    from multipath.router import LANE_SEND_BUFFER
+    for name in ("letnote-v3-control.json5", "letnote-v3-robot.json5"):
+        path = ROOT / "examples" / name
+        if not path.exists():
+            continue
+        manifest = generate(load(path), tmp_path / name.split("-")[-1][:5])
+        router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+        lanes = [value for value in router["listen"]["endpoints"] + router["connect"]["endpoints"]
+                 if value.startswith(("tcp/", "udp/"))]
+        assert lanes
+        for value in lanes:
+            config = value.split("#", 1)[1].split(";")
+            assert (f"so_sndbuf={LANE_SEND_BUFFER}" in config) == value.startswith("tcp/")
+
+
+def test_started_fragmented_message_is_finished_until_the_lease(tmp_path):
+    # Dropping a large message partway wastes the fragments already sent.
+    manifest = generate(load(ROOT / "examples/letnote-v3-robot.json5"), tmp_path / "r")
+    router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
+    tx = router["transport"]["link"]["tx"]
+    assert tx["queue"]["congestion_control"]["drop"]["max_wait_before_drop_fragments"] == tx["lease"] * 1000
+
+
+def test_class_proxies_bound_their_socket_buffers():
+    script = (ROOT / "bringup/omr-class-proxies").read_text()
+    assert "--inbound-recv-buffer-size 65536" in script
+    assert "--outbound-send-buffer-size 65536" in script
+
+
 def test_auto_peer_interface_never_invents_an_omr_internal_host_acl(tmp_path):
     data = minimal()
     manifest = generate(data, tmp_path)
