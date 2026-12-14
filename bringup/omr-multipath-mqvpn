@@ -29,6 +29,7 @@ config_load() {
 
 start_service() {
     local enabled binary ca_file endpoints dscp_priority udp_gso insecure server_name
+    local lane_cc outer_dscp
     local control_port control_addr control_listen
     config_load mqvpn
     config_get_bool enabled settings enable 0
@@ -38,6 +39,16 @@ start_service() {
     config_get endpoints multipath_extension path_endpoints_file '/etc/multipath/mqvpn-paths.json'
     config_get_bool dscp_priority multipath_extension dscp_priority 1
     config_get_bool udp_gso multipath_extension udp_gso 0
+    # A congestion window per class lane (one application TCP connection) and
+    # path, as MPTCP has one per class connection.
+    config_get_bool lane_cc multipath_extension lane_cc 1
+    # Experiments only: one outer DSCP for every classified packet, so the
+    # classes are ordered by the transport alone (-1: each class's DSCP).
+    config_get outer_dscp multipath_extension outer_dscp '-1'
+    case "$outer_dscp" in
+        -1|[0-9]|[1-5][0-9]|6[0-3]) ;;
+        *) logger -t multipath-mqvpn 'invalid outer_dscp'; return 1 ;;
+    esac
     config_get insecure server insecure 'missing'
     config_get server_name server server_name ''
     config_get control_port control control_port '9091'
@@ -89,6 +100,8 @@ start_service() {
         echo 'ReconnectInterval = 1'
         echo '[Advanced]'
         echo "DscpPriority = $(_bool "$dscp_priority")"
+        echo "LaneCongestionControl = $(_bool "$lane_cc")"
+        [ "$outer_dscp" = -1 ] || echo "OuterDscp = $outer_dscp"
         echo "UdpGso = $(_bool "$udp_gso")"
         echo "PathEndpointsFile = $endpoints"
     } >> "$CONF"

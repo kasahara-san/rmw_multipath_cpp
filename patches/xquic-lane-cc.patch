@@ -1,0 +1,463 @@
+--- a/src/transport/xqc_conn.c
++++ b/src/transport/xqc_conn.c
+@@ -55,6 +55,7 @@
+     .multipath_version = XQC_MULTIPATH_3E, /* draft-21 default; dispatch still accepts
+                                               XQC_MULTIPATH_10 for backward interop */
+     .spurious_loss_detect_on = 0,
++    .lane_cc_on = 0,
+     .anti_amplification_limit = XQC_DEFAULT_ANTI_AMPLIFICATION_LIMIT,
+     .keyupdate_pkt_threshold = 0,
+     .max_pkt_out_size = XQC_PACKET_OUT_SIZE,
+@@ -195,6 +196,7 @@
+     engine->default_conn_settings.linger = settings->linger;
+     engine->default_conn_settings.spurious_loss_detect_on =
+         settings->spurious_loss_detect_on;
++    engine->default_conn_settings.lane_cc_on = settings->lane_cc_on;
+     engine->default_conn_settings.datagram_force_retrans_on =
+         settings->datagram_force_retrans_on;
+     engine->default_conn_settings.enable_pmtud = settings->enable_pmtud;
+--- a/src/transport/xqc_multipath.c
++++ b/src/transport/xqc_multipath.c
+@@ -1558,6 +1558,7 @@
+         if (XQC_IS_ACK_ELICITING(packet_out->po_frame_types)) {
+             path->path_schedule_bytes += packet_out->po_cc_size;
+         }
++        xqc_send_ctl_lane_on_scheduled(path->path_send_ctl, packet_out);
+     }
+ }
+ 
+@@ -1572,6 +1573,7 @@
+         if (XQC_IS_ACK_ELICITING(packet_out->po_frame_types)) {
+             path->path_schedule_bytes -= packet_out->po_cc_size;
+         }
++        xqc_send_ctl_lane_on_unscheduled(path->path_send_ctl, packet_out);
+     }
+ }
+ 
+--- a/src/transport/xqc_pacing.c
++++ b/src/transport/xqc_pacing.c
+@@ -42,6 +42,10 @@
+     }
+ 
+     cwnd = send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(send_ctl->ctl_cong);
++    if (send_ctl->ctl_lane_cc_on) {
++        /* rmw_multipath: lanes send by windows of their own */
++        cwnd = xqc_max(cwnd, xqc_send_ctl_lane_cwnd_sum(send_ctl));
++    }
+ 
+     xqc_usec_t srtt = send_ctl->ctl_srtt;
+     if (srtt == 0) {
+--- a/src/transport/xqc_packet_out.c
++++ b/src/transport/xqc_packet_out.c
+@@ -194,6 +194,8 @@
+     dst->po_send_cwnd_blk_ts = 0;
+     dst->po_sched_cwnd_blk_ts = 0;
+     dst->po_send_pacing_blk_ts = 0;
++    dst->po_lane_slot = 0;
++    dst->po_lane_sched = 0;
+ }
+ 
+ 
+--- a/src/transport/xqc_packet_out.h
++++ b/src/transport/xqc_packet_out.h
+@@ -127,6 +127,13 @@
+     xqc_stream_id_t         po_qos_sid;
+     uint64_t                po_qos_tag;
+     uint8_t                 po_qos_fair;    /* po_qos_sid/po_qos_tag are set */
++    /* rmw_multipath lane congestion control: 1 + slot of the lane whose
++     * bytes in flight (po_lane_slot) or scheduled bytes (po_lane_sched)
++     * count this packet, 0 for none; the generation guards a reused slot */
++    uint8_t                 po_lane_slot;
++    uint8_t                 po_lane_sched;
++    uint16_t                po_lane_gen;
++    uint16_t                po_lane_sched_gen;
+ 
+     /* Multipath */
+     uint16_t                po_path_flag;
+--- a/src/transport/xqc_send_ctl.c
++++ b/src/transport/xqc_send_ctl.c
+@@ -179,6 +179,16 @@
+         send_ctl->ctl_cong_callback->xqc_cong_ctl_init(send_ctl->ctl_cong, send_ctl, conn->conn_settings.cc_params);
+     }
+ 
++    /* lanes run copies of the path controller: only one that keeps no
++     * state in the send controller (no delivery-rate sampler) can */
++    send_ctl->ctl_lane_cc_on = conn->conn_settings.lane_cc_on
++        && send_ctl->ctl_cong_callback->xqc_cong_ctl_init != NULL
++        && send_ctl->ctl_cong_callback->xqc_cong_ctl_init_bbr == NULL
++        && send_ctl->ctl_cong_callback->xqc_cong_ctl_on_ack_multiple_pkts == NULL
++        && send_ctl->ctl_cong_callback->xqc_cong_ctl_on_ack != NULL;
++    xqc_memzero(send_ctl->ctl_lane_cc, sizeof(send_ctl->ctl_lane_cc));
++    send_ctl->ctl_lane_blocked = 0;
++
+     xqc_pacing_init(&send_ctl->ctl_pacing, conn->conn_settings.pacing_on, send_ctl);
+ 
+     send_ctl->ctl_info.record_interval = XQC_DEFAULT_RECORD_INTERVAL;
+@@ -471,12 +481,217 @@
+  * another.  The signals QUIC provides for congestion control are
+  * generic and are designed to support different algorithms.
+  */
++/* rmw_multipath: lane congestion control.
++ *
++ * All classified streams of a connection share one congestion window per
++ * path in plain QUIC.  The Hybrid TCP lane carries every application TCP
++ * connection as one such stream, so a bulk connection (camera images) that
++ * fills the window, and the window reductions its queue losses cause, hold
++ * back the packets of the urgent connections of the same path: urgency
++ * ordering decides only which packet goes when the window opens.  Measured
++ * 2026-12-13 (two robots, three 0.5 Mbit/s CAKE paths, FIFO within a tin):
++ * pose samples waited up to 1-3.5 s in the sender while the bottleneck
++ * queues delayed them by at most ~0.2 s.  Over MPTCP, each application
++ * connection is a TCP connection with windows of its own and was not held
++ * back.  A lane here gives each classified stream that window and bytes in
++ * flight of its own on each path.  Loss detection, RTT estimation, PTO,
++ * pacing and path scheduling stay per path; the path controller still
++ * sees every packet. */
++xqc_bool_t
++xqc_send_ctl_is_lane_packet(const xqc_packet_out_t *po)
++{
++    return po->po_qos_valid && po->po_qos_fair
++        && po->po_pkt.pkt_pns == XQC_PNS_APP_DATA
++        && XQC_CAN_IN_FLIGHT(po->po_frame_types)
++        && XQC_IS_ACK_ELICITING(po->po_frame_types);
++}
++
++static xqc_lane_cc_t *
++xqc_send_ctl_lane_by_ref(xqc_send_ctl_t *send_ctl, uint8_t ref, uint16_t gen)
++{
++    if (ref == 0 || ref > XQC_LANE_CC_SLOTS) {
++        return NULL;
++    }
++    xqc_lane_cc_t *lane = &send_ctl->ctl_lane_cc[ref - 1];
++    if (!lane->used || lane->gen != gen) {
++        return NULL;
++    }
++    return lane;
++}
++
++xqc_lane_cc_t *
++xqc_send_ctl_lane_of(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po, xqc_bool_t alloc)
++{
++    xqc_connection_t *conn = send_ctl->ctl_conn;
++    xqc_lane_cc_t *lane, *free_slot = NULL, *idle = NULL;
++    int i;
++
++    if (!send_ctl->ctl_lane_cc_on || !xqc_send_ctl_is_lane_packet(po)) {
++        return NULL;
++    }
++    for (i = 0; i < XQC_LANE_CC_SLOTS; i++) {
++        lane = &send_ctl->ctl_lane_cc[i];
++        if (lane->used && lane->sid == po->po_qos_sid) {
++            return lane;
++        }
++        if (!lane->used) {
++            if (free_slot == NULL) {
++                free_slot = lane;
++            }
++        } else if (lane->inflight == 0 && lane->scheduled == 0
++                   && (idle == NULL || lane->last_used < idle->last_used))
++        {
++            idle = lane;
++        }
++    }
++    if (!alloc) {
++        return NULL;
++    }
++    /* more lanes than slots: reuse the longest idle one; none idle, the
++     * packet goes by the path window as without lanes */
++    lane = free_slot ? free_slot : idle;
++    if (lane == NULL) {
++        return NULL;
++    }
++    if (lane->cong == NULL) {
++        lane->cong = xqc_pcalloc(conn->conn_pool,
++                                 send_ctl->ctl_cong_callback->xqc_cong_ctl_size());
++        if (lane->cong == NULL) {
++            return NULL;
++        }
++    }
++    send_ctl->ctl_cong_callback->xqc_cong_ctl_init(lane->cong, send_ctl,
++                                                   conn->conn_settings.cc_params);
++    lane->sid = po->po_qos_sid;
++    lane->used = 1;
++    lane->gen++;
++    lane->inflight = 0;
++    lane->scheduled = 0;
++    lane->last_used = xqc_monotonic_timestamp();
++    xqc_log(conn->log, XQC_LOG_INFO, "|lane cc|path:%ui|slot:%d|stream:%ui|gen:%ud|",
++            send_ctl->ctl_path->path_id, (int)(lane - send_ctl->ctl_lane_cc),
++            po->po_qos_sid, (unsigned)lane->gen);
++    return lane;
++}
++
++void
++xqc_send_ctl_lane_on_scheduled(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po)
++{
++    xqc_lane_cc_t *lane = xqc_send_ctl_lane_of(send_ctl, po, 1);
++    if (lane == NULL) {
++        po->po_lane_sched = 0;
++        return;
++    }
++    lane->scheduled += po->po_cc_size;
++    po->po_lane_sched = (uint8_t)(lane - send_ctl->ctl_lane_cc) + 1;
++    po->po_lane_sched_gen = lane->gen;
++}
++
++void
++xqc_send_ctl_lane_on_unscheduled(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po)
++{
++    xqc_lane_cc_t *lane = xqc_send_ctl_lane_by_ref(send_ctl, po->po_lane_sched,
++                                                   po->po_lane_sched_gen);
++    if (lane != NULL) {
++        lane->scheduled = xqc_uint32_bounded_subtract(lane->scheduled, po->po_cc_size);
++    }
++    po->po_lane_sched = 0;
++}
++
++/* the path dropped its packets in flight and its schedule */
++void
++xqc_send_ctl_lane_reset(xqc_send_ctl_t *send_ctl)
++{
++    for (int i = 0; i < XQC_LANE_CC_SLOTS; i++) {
++        send_ctl->ctl_lane_cc[i].inflight = 0;
++        send_ctl->ctl_lane_cc[i].scheduled = 0;
++    }
++}
++
++/* pacing: the lanes together may have more in flight than the path window */
++uint64_t
++xqc_send_ctl_lane_cwnd_sum(xqc_send_ctl_t *send_ctl)
++{
++    uint64_t sum = 0;
++    for (int i = 0; i < XQC_LANE_CC_SLOTS; i++) {
++        xqc_lane_cc_t *lane = &send_ctl->ctl_lane_cc[i];
++        if (lane->used && lane->cong && (lane->inflight || lane->scheduled)) {
++            sum += send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(lane->cong);
++        }
++    }
++    return sum;
++}
++
++static void
++xqc_send_ctl_lane_on_lost(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po)
++{
++    if (!(po->po_flag & XQC_POF_IN_FLIGHT)) {
++        return;
++    }
++    xqc_lane_cc_t *lane = xqc_send_ctl_lane_by_ref(send_ctl, po->po_lane_slot, po->po_lane_gen);
++    if (lane != NULL && send_ctl->ctl_cong_callback->xqc_cong_ctl_on_lost) {
++        send_ctl->ctl_cong_callback->xqc_cong_ctl_on_lost(lane->cong, po->po_sent_time);
++    }
++}
++
++static void
++xqc_send_ctl_lane_undo(xqc_send_ctl_t *send_ctl)
++{
++    if (!send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction) {
++        return;
++    }
++    for (int i = 0; i < XQC_LANE_CC_SLOTS; i++) {
++        if (send_ctl->ctl_lane_cc[i].used && send_ctl->ctl_lane_cc[i].cong) {
++            send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction(send_ctl->ctl_lane_cc[i].cong);
++        }
++    }
++}
++
++static void
++xqc_send_ctl_lane_reset_cwnd(xqc_send_ctl_t *send_ctl)
++{
++    if (!send_ctl->ctl_cong_callback->xqc_cong_ctl_reset_cwnd) {
++        return;
++    }
++    for (int i = 0; i < XQC_LANE_CC_SLOTS; i++) {
++        if (send_ctl->ctl_lane_cc[i].used && send_ctl->ctl_lane_cc[i].cong) {
++            send_ctl->ctl_cong_callback->xqc_cong_ctl_reset_cwnd(send_ctl->ctl_lane_cc[i].cong);
++        }
++    }
++}
++
+ int
+ xqc_send_ctl_can_send(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *packet_out, uint32_t schedule_bytes)
+ {
+     xqc_connection_t *conn = send_ctl->ctl_conn;
+ 
+     int can = 1;
++
++    xqc_lane_cc_t *lane = xqc_send_ctl_lane_of(send_ctl, packet_out, 1);
++    if (lane != NULL) {
++        uint64_t lane_cwnd = send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(lane->cong);
++        if (conn->conn_settings.so_sndbuf > 0) {
++            lane_cwnd = xqc_min(lane_cwnd, conn->conn_settings.so_sndbuf);
++        }
++        /* A packet in a path's schedule was admitted against its lane's
++         * window then and is counted in the lane's scheduled bytes; one not
++         * yet scheduled waits for the lane's packets ahead of it.  An empty
++         * lane may always send one. */
++        uint64_t queued = lane->inflight;
++        if (!(packet_out->po_flag & XQC_POF_IN_PATH_BUF_LIST)) {
++            queued += lane->scheduled;
++        }
++        if (queued > 0 && queued + packet_out->po_used_size > lane_cwnd) {
++            can = 0;
++            send_ctl->ctl_lane_blocked++;
++        }
++        xqc_conn_log(conn, XQC_LOG_DEBUG,
++                     "|path:%ui|lane:%d|can:%d|pkt_sz:%ud|inflight:%ud|scheduled:%ud|cwnd:%ui|stream_id:%ui|",
++                     send_ctl->ctl_path->path_id, (int)(lane - send_ctl->ctl_lane_cc), can,
++                     packet_out->po_used_size, lane->inflight, lane->scheduled, lane_cwnd,
++                     packet_out->po_qos_sid);
++        return can;
++    }
+     unsigned congestion_window = send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(send_ctl->ctl_cong);
+ 
+     if (conn->conn_settings.so_sndbuf > 0) {
+@@ -637,6 +852,15 @@
+             send_ctl->ctl_bytes_in_flight += packet_out->po_used_size;
+             send_ctl->ctl_bytes_ack_eliciting_inflight[packet_out->po_pkt.pkt_pns] += packet_out->po_used_size;
+             packet_out->po_flag |= XQC_POF_IN_FLIGHT;
++            packet_out->po_lane_slot = 0;
++            xqc_lane_cc_t *lane = xqc_send_ctl_lane_of(send_ctl, packet_out, 1);
++            if (lane != NULL) {
++                lane->inflight += packet_out->po_used_size;
++                lane->last_used = packet_out->po_sent_time ? packet_out->po_sent_time
++                                                           : xqc_monotonic_timestamp();
++                packet_out->po_lane_slot = (uint8_t)(lane - send_ctl->ctl_lane_cc) + 1;
++                packet_out->po_lane_gen = lane->gen;
++            }
+         }
+     }
+ }
+@@ -656,6 +880,12 @@
+             send_ctl->ctl_bytes_ack_eliciting_inflight[packet_out->po_pkt.pkt_pns] = xqc_uint32_bounded_subtract(send_ctl->ctl_bytes_ack_eliciting_inflight[packet_out->po_pkt.pkt_pns], packet_out->po_used_size);
+             send_ctl->ctl_bytes_in_flight = xqc_uint32_bounded_subtract(send_ctl->ctl_bytes_in_flight, packet_out->po_used_size);
+             packet_out->po_flag &= ~XQC_POF_IN_FLIGHT;
++            /* po_lane_slot stays for the lane's controller (on_ack) */
++            xqc_lane_cc_t *lane = xqc_send_ctl_lane_by_ref(send_ctl, packet_out->po_lane_slot,
++                                                           packet_out->po_lane_gen);
++            if (lane != NULL) {
++                lane->inflight = xqc_uint32_bounded_subtract(lane->inflight, packet_out->po_used_size);
++            }
+             if (packet_out->po_flag & XQC_POF_INFLIGHT_CANCELED) {
+                 /* Cancelled packets can not be acked. It could lead to bw under-estimation because of no enough application data. Therefore, we should mark the path as application limited. */
+                 send_ctl->ctl_app_limited = (send_ctl->ctl_delivered + send_ctl->ctl_bytes_in_flight) ? (send_ctl->ctl_delivered + send_ctl->ctl_bytes_in_flight) : 1;
+@@ -1045,6 +1275,7 @@
+                     && --send_ctl->ctl_undo_pending == 0)
+                 {
+                     send_ctl->ctl_undo_valid = 0;
++                    xqc_send_ctl_lane_undo(send_ctl);
+                     if (send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction) {
+                         send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction(send_ctl->ctl_cong);
+                         xqc_log(conn->log, XQC_LOG_DEBUG, "|undo spurious reduction|path:%ui|cwnd:%ui|",
+@@ -1659,6 +1890,7 @@
+                     }   
+                 }
+                 
++                xqc_send_ctl_lane_on_lost(send_ctl, po);
+                 xqc_send_ctl_decrease_inflight(conn, po);
+ 
+                 if (po->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+@@ -1818,6 +2050,7 @@
+ 
+             /* we reset BBR's cwnd here */
+             send_ctl->ctl_cong_callback->xqc_cong_ctl_reset_cwnd(send_ctl->ctl_cong);
++            xqc_send_ctl_lane_reset_cwnd(send_ctl);
+         }
+ 
+         if (send_ctl->ctl_info.last_lost_time + send_ctl->ctl_info.record_interval <= now) {
+@@ -1921,7 +2154,13 @@
+ {
+     if (send_ctl->ctl_cong_callback->xqc_cong_ctl_on_ack) {
+         send_ctl->ctl_cong_callback->xqc_cong_ctl_on_ack(send_ctl->ctl_cong, acked_packet, now);
++        xqc_lane_cc_t *lane = xqc_send_ctl_lane_by_ref(send_ctl, acked_packet->po_lane_slot,
++                                                       acked_packet->po_lane_gen);
++        if (lane != NULL) {
++            send_ctl->ctl_cong_callback->xqc_cong_ctl_on_ack(lane->cong, acked_packet, now);
++        }
+     }
++    acked_packet->po_lane_slot = 0;
+     /* For CUBIC debug */
+ #if 0
+     // xqc_cubic_t *c = (xqc_cubic_t*)(send_ctl->ctl_cong);
+--- a/src/transport/xqc_send_ctl.h
++++ b/src/transport/xqc_send_ctl.h
+@@ -16,6 +16,8 @@
+ 
+ #define XQC_kPacketThreshold                3
+ #define XQC_LOSS_CLASSES                    9  /* 0 unused: path-wide state */
++/* rmw_multipath: lanes with a congestion controller of their own per path */
++#define XQC_LANE_CC_SLOTS                   16
+ #define XQC_kTimeThresholdShift             3
+ #define XQC_kPersistentCongestionThreshold  3
+ 
+@@ -37,6 +39,21 @@
+ #define XQC_DEFAULT_RECORD_INTERVAL         (100000)    /* 100ms record interval */
+ #define XQC_DEFAULT_RTT_CHANGE_THRESHOLD    (50 * 1000) /* 50ms */
+ #define XQC_DEFAULT_BW_CHANGE_THRESHOLD     (50)        /* percentage of bandwidth change */
++/* One lane: the packets of one classified stream (one application TCP
++ * connection carried by the Hybrid TCP lane) on one path.  A lane has its
++ * own congestion window and bytes in flight, as the same flow would have as
++ * a TCP connection of its own, so the losses and the queue of a bulk lane
++ * do not hold back the packets of the other lanes of the path. */
++typedef struct xqc_lane_cc_s {
++    xqc_stream_id_t             sid;
++    uint8_t                     used;
++    uint16_t                    gen;
++    uint32_t                    inflight;
++    uint32_t                    scheduled;
++    xqc_usec_t                  last_used;
++    void                       *cong;
++} xqc_lane_cc_t;
++
+ typedef struct {
+     xqc_usec_t  last_record_time;     /* last periodic record time */
+     xqc_usec_t  last_rtt_time;        /* last time the rtt was drastically changed */
+@@ -220,8 +237,23 @@
+ 
+     uint64_t                    ctl_ack_sent_cnt;
+ 
++    /* rmw_multipath: per-lane congestion control (conn setting lane_cc_on,
++     * loss-based controllers only).  The path controller keeps seeing every
++     * packet, for the scheduler, pacing and statistics, and gates the
++     * packets that belong to no lane. */
++    uint8_t                     ctl_lane_cc_on;
++    uint32_t                    ctl_lane_blocked;
++    xqc_lane_cc_t               ctl_lane_cc[XQC_LANE_CC_SLOTS];
++
+ } xqc_send_ctl_t;
+ 
++xqc_bool_t xqc_send_ctl_is_lane_packet(const xqc_packet_out_t *po);
++xqc_lane_cc_t *xqc_send_ctl_lane_of(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po, xqc_bool_t alloc);
++void xqc_send_ctl_lane_on_scheduled(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po);
++void xqc_send_ctl_lane_on_unscheduled(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po);
++void xqc_send_ctl_lane_reset(xqc_send_ctl_t *send_ctl);
++uint64_t xqc_send_ctl_lane_cwnd_sum(xqc_send_ctl_t *send_ctl);
++
+ 
+ /*
+  * Per-path connection-level PTO estimate used by callers that do not need
+--- a/src/transport/xqc_send_queue.c
++++ b/src/transport/xqc_send_queue.c
+@@ -755,6 +755,7 @@
+         for (xqc_pkt_num_space_t pns = 0; pns < XQC_PNS_N; ++pns) {
+             path->path_send_ctl->ctl_bytes_ack_eliciting_inflight[pns] = 0;
+         }
++        xqc_send_ctl_lane_reset(path->path_send_ctl);
+ 
+         xqc_path_schedule_buf_pre_destroy(send_queue, path);
+     }
+--- a/include/xquic/xquic.h
++++ b/include/xquic/xquic.h
+@@ -1535,6 +1535,13 @@
+     xqc_msec_t idle_time_out;
+     xqc_usec_t fec_conn_queue_rpr_timeout;
+     int32_t spurious_loss_detect_on;
++    /**
++     * rmw_multipath: give each classified stream (RFC 9218 priority set with
++     * a DSCP, one lane) a congestion window of its own on every path, as if
++     * it were a connection of its own.  Loss-based controllers (cubic,
++     * reno) only; ignored for BBR.  Default 0.
++     */
++    int32_t lane_cc_on;
+     /** limit of anti-amplification, default 5 */
+     uint32_t anti_amplification_limit;
+     /**

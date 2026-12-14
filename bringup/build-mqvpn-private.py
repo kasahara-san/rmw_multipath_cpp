@@ -41,7 +41,7 @@ def main():
                 clone_cache(cache/name,destination/name,header.split()[2].decode())
     stamp=source/'.multipath-source.json'
     patches={n:hashlib.sha256((ROOT/'patches'/n).read_bytes()).hexdigest()
-             for n in ('mqvpn-omr-qos-paths.patch','mqvpn-linux-reconnect-recovery.patch','mqvpn-linux-dynamic-admission.patch','mqvpn-stream-unsent-bound.patch','xquic-omr-qos.patch')}
+             for n in ('mqvpn-omr-qos-paths.patch','mqvpn-linux-reconnect-recovery.patch','mqvpn-linux-dynamic-admission.patch','mqvpn-stream-unsent-bound.patch','mqvpn-lane-cc.patch','mqvpn-tcp-lane-window.patch','xquic-omr-qos.patch','xquic-lane-cc.patch','xquic-class-loss-state.patch')}
     expected=dict(base=PIN,xquic=XQUIC,boringssl=BORINGSSL,patches=patches)
     if source.exists():
         if not stamp.exists() or json.loads(stamp.read_text())!=expected:
@@ -64,8 +64,16 @@ def main():
         run(['git','apply',ROOT/'patches/mqvpn-linux-dynamic-admission.patch'],source)
         run(['git','apply','--check',ROOT/'patches/mqvpn-stream-unsent-bound.patch'],source)
         run(['git','apply',ROOT/'patches/mqvpn-stream-unsent-bound.patch'],source)
+        run(['git','apply','--check',ROOT/'patches/mqvpn-lane-cc.patch'],source)
+        run(['git','apply',ROOT/'patches/mqvpn-lane-cc.patch'],source)
+        run(['git','apply','--check',ROOT/'patches/mqvpn-tcp-lane-window.patch'],source)
+        run(['git','apply',ROOT/'patches/mqvpn-tcp-lane-window.patch'],source)
         run(['git','apply','--check',ROOT/'patches/xquic-omr-qos.patch'],xqc)
         run(['git','apply',ROOT/'patches/xquic-omr-qos.patch'],xqc)
+        run(['git','apply','--check',ROOT/'patches/xquic-lane-cc.patch'],xqc)
+        run(['git','apply',ROOT/'patches/xquic-lane-cc.patch'],xqc)
+        run(['git','apply','--check',ROOT/'patches/xquic-class-loss-state.patch'],xqc)
+        run(['git','apply',ROOT/'patches/xquic-class-loss-state.patch'],xqc)
         stamp.write_text(json.dumps(expected,indent=2)+'\n')
     xqc=source/'third_party/xquic';ssl=xqc/'third_party/boringssl'
     run(['cmake','-S',ssl,'-B',ssl/'build','-DCMAKE_BUILD_TYPE=Debug',
@@ -102,7 +110,7 @@ def main():
         sanitize=a.sanitize,test_run=a.test,limitations=[
         'Requires matched private XQUIC ABI; never install over system XQUIC.',
         'DscpPriority requires UdpGso=false on both peers.',
-        'No new QUIC wire frames, CC or path scheduler.',
+        'No new QUIC wire frames or path scheduler; LaneCongestionControl runs the configured loss-based CC per classified stream and path.',
         'RFC9218 Priority header is sent for classified CONNECT streams.']),indent=2)+'\n')
     print(binary)
 

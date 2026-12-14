@@ -1,0 +1,222 @@
+diff --git a/src/transport/xqc_packet_out.h b/src/transport/xqc_packet_out.h
+index c4a9beb..2549756 100644
+--- a/src/transport/xqc_packet_out.h
++++ b/src/transport/xqc_packet_out.h
+@@ -134,6 +134,9 @@ typedef struct xqc_packet_out_s {
+     uint8_t                 po_lane_sched;
+     uint16_t                po_lane_gen;
+     uint16_t                po_lane_sched_gen;
++    /* send order within its loss class on its path (1, 2, ...): the packet
++     * threshold of class loss detection counts packets of the class */
++    uint64_t                po_class_seq;
+ 
+     /* Multipath */
+     uint16_t                po_path_flag;
+diff --git a/src/transport/xqc_send_ctl.c b/src/transport/xqc_send_ctl.c
+index fa6bef5..5f756d9 100644
+--- a/src/transport/xqc_send_ctl.c
++++ b/src/transport/xqc_send_ctl.c
+@@ -137,6 +137,11 @@ xqc_send_ctl_create(xqc_path_ctx_t *path)
+     for (size_t i = 0; i < XQC_LOSS_CLASSES; i++) {
+         send_ctl->ctl_class_largest_acked[i] = XQC_MAX_UINT64_VALUE;
+         send_ctl->ctl_class_latest_rtt[i] = 0;
++        send_ctl->ctl_class_pkt_thresh[i] = send_ctl->ctl_reordering_packet_threshold;
++        send_ctl->ctl_class_srtt[i] = 0;
++        send_ctl->ctl_class_time_shift[i] = XQC_kTimeThresholdShift;
++        send_ctl->ctl_class_sent_seq[i] = 0;
++        send_ctl->ctl_class_acked_seq[i] = 0;
+     }
+     for (size_t i = 0; i < XQC_PNS_N; i++) {
+         send_ctl->ctl_largest_acked[i] = XQC_MAX_UINT64_VALUE;
+@@ -241,6 +246,11 @@ xqc_send_ctl_reset(xqc_send_ctl_t *send_ctl)
+     for (size_t i = 0; i < XQC_LOSS_CLASSES; i++) {
+         send_ctl->ctl_class_largest_acked[i] = XQC_MAX_UINT64_VALUE;
+         send_ctl->ctl_class_latest_rtt[i] = 0;
++        send_ctl->ctl_class_pkt_thresh[i] = send_ctl->ctl_reordering_packet_threshold;
++        send_ctl->ctl_class_srtt[i] = 0;
++        send_ctl->ctl_class_time_shift[i] = XQC_kTimeThresholdShift;
++        send_ctl->ctl_class_sent_seq[i] = 0;
++        send_ctl->ctl_class_acked_seq[i] = 0;
+     }
+     for (size_t i = 0; i < XQC_PNS_N; i++) {
+         send_ctl->ctl_largest_acked[i] = XQC_MAX_UINT64_VALUE;
+@@ -970,6 +980,11 @@ xqc_send_ctl_on_packet_sent(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_
+         pn_ctl->ctl_largest_sent[pns] = packet_out->po_pkt.pkt_num;
+     }
+ 
++    {
++        unsigned cls = xqc_send_ctl_loss_class(pns, packet_out);
++        packet_out->po_class_seq = cls ? ++send_ctl->ctl_class_sent_seq[cls] : 0;
++    }
++
+     send_ctl->ctl_bytes_send += packet_out->po_enc_size;
+     if (packet_out->po_frame_types & (XQC_FRAME_BIT_STREAM | XQC_FRAME_BIT_DATAGRAM)) {
+         send_ctl->ctl_app_bytes_send += packet_out->po_enc_size;
+@@ -1148,6 +1163,10 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+     xqc_packet_number_t frame_largest_ack = ack_info->ranges[0].high;
+     xqc_packet_number_t spurious_loss_pktnum = 0;
+     xqc_usec_t spurious_loss_sent_time = 0;
++    /* first spurious loss of each queue class in this ACK */
++    xqc_packet_number_t class_spurious_pktnum[XQC_LOSS_CLASSES] = {0};
++    xqc_usec_t class_spurious_sent_time[XQC_LOSS_CLASSES] = {0};
++    unsigned char class_spurious[XQC_LOSS_CLASSES] = {0};
+     unsigned char need_del_record = 0;
+     int stream_frame_acked = 0;
+ 
+@@ -1234,6 +1253,9 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+                     || packet_out->po_pkt.pkt_num > send_ctl->ctl_class_largest_acked[loss_class]))
+             {
+                 send_ctl->ctl_class_largest_acked[loss_class] = packet_out->po_pkt.pkt_num;
++                if (packet_out->po_class_seq > send_ctl->ctl_class_acked_seq[loss_class]) {
++                    send_ctl->ctl_class_acked_seq[loss_class] = packet_out->po_class_seq;
++                }
+                 if (!(packet_out->po_flag & XQC_POF_PMTUD_PROBING)) {
+                     class_acked_sent_time[loss_class] = packet_out->po_sent_time;
+                 }
+@@ -1261,7 +1283,14 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+             /* Packet previously declared lost gets acked */
+             if (!(packet_out->po_flag & XQC_POF_SPURIOUS_LOSS) && (packet_out->po_flag & XQC_POF_RETRANSED)) {
+                 ++send_ctl->ctl_spurious_loss_count;
+-                if (!spurious_loss_detected) {
++                unsigned sp_class = xqc_send_ctl_loss_class(pns, packet_out);
++                if (sp_class) {
++                    if (!class_spurious[sp_class]) {
++                        class_spurious[sp_class] = 1;
++                        class_spurious_pktnum[sp_class] = packet_out->po_class_seq;
++                        class_spurious_sent_time[sp_class] = packet_out->po_sent_time;
++                    }
++                } else if (!spurious_loss_detected) {
+                     spurious_loss_detected = 1;
+                     spurious_loss_pktnum = packet_out->po_pkt.pkt_num;
+                     spurious_loss_sent_time = packet_out->po_sent_time;
+@@ -1317,7 +1346,10 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+     if (has_ack_eliciting && ack_on_same_path) {
+         for (unsigned c = 1; c < XQC_LOSS_CLASSES; c++) {
+             if (class_acked_sent_time[c] && ack_recv_time >= class_acked_sent_time[c]) {
+-                send_ctl->ctl_class_latest_rtt[c] = ack_recv_time - class_acked_sent_time[c];
++                xqc_usec_t rtt = ack_recv_time - class_acked_sent_time[c];
++                send_ctl->ctl_class_latest_rtt[c] = rtt;
++                send_ctl->ctl_class_srtt[c] = send_ctl->ctl_class_srtt[c]
++                    ? (7 * send_ctl->ctl_class_srtt[c] + rtt) / 8 : rtt;
+             }
+         }
+     }
+@@ -1343,6 +1375,12 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
+         xqc_send_ctl_on_spurious_loss_detected(send_ctl, pns, ack_recv_time, path_largest_pkt_num,
+                                                spurious_loss_pktnum, spurious_loss_sent_time);
+     }
++    for (unsigned c = 1; c < XQC_LOSS_CLASSES; c++) {
++        if (class_spurious[c]) {
++            xqc_send_ctl_on_class_spurious_loss(send_ctl, c, ack_recv_time,
++                                                class_spurious_pktnum[c], class_spurious_sent_time[c]);
++        }
++    }
+ 
+     /* DetectAndRemoveLostPackets + OnPacketsLost */
+     xqc_send_ctl_detect_lost(send_ctl, send_queue, pns, ack_recv_time);
+@@ -1626,6 +1664,49 @@ xqc_send_ctl_on_spurious_loss_detected(xqc_send_ctl_t *send_ctl,
+             send_ctl->ctl_reordering_packet_threshold, send_ctl->ctl_reordering_time_threshold_shift);
+ }
+ 
++/* RFC 9002 s6.1 adaptive thresholds, per queue class: the gap and delay
++ * are measured against the class's own largest acked packet and RTT. */
++void
++xqc_send_ctl_on_class_spurious_loss(xqc_send_ctl_t *send_ctl, unsigned cls,
++    xqc_usec_t ack_recv_time, xqc_packet_number_t spurious_loss_pktnum,
++    xqc_usec_t spurious_loss_sent_time)
++{
++    if (!send_ctl->ctl_conn->conn_settings.spurious_loss_detect_on
++        || cls == 0 || cls >= XQC_LOSS_CLASSES)
++    {
++        return;
++    }
++
++    /* spurious_loss_pktnum: the class send order (po_class_seq) of the packet */
++    uint64_t largest = send_ctl->ctl_class_acked_seq[cls];
++    if (spurious_loss_pktnum && largest >= spurious_loss_pktnum) {
++        send_ctl->ctl_class_pkt_thresh[cls] = xqc_max(send_ctl->ctl_class_pkt_thresh[cls],
++                                                      largest - spurious_loss_pktnum + 1);
++    }
++
++    if (ack_recv_time >= spurious_loss_sent_time) {
++        xqc_usec_t interval = ack_recv_time - spurious_loss_sent_time;
++        /* against the smoothed RTT: the latest RTT sample comes from the
++         * same ACK and has grown with the very queue that delayed the
++         * packet, so it would hide the reordering (the threshold would
++         * never widen) */
++        xqc_usec_t max_rtt = send_ctl->ctl_class_srtt[cls];
++        if (max_rtt == 0) {
++            max_rtt = xqc_max(send_ctl->ctl_latest_rtt, send_ctl->ctl_srtt);
++        }
++        while (max_rtt + (max_rtt >> send_ctl->ctl_class_time_shift[cls]) < interval
++               && send_ctl->ctl_class_time_shift[cls] > 0)
++        {
++            --send_ctl->ctl_class_time_shift[cls];
++        }
++    }
++
++    xqc_log(send_ctl->ctl_conn->log, XQC_LOG_DEBUG,
++            "|class:%ud|class_pkt_thresh:%ui|class_time_shift:%d|class_srtt:%ui|",
++            cls, send_ctl->ctl_class_pkt_thresh[cls],
++            (int)send_ctl->ctl_class_time_shift[cls], send_ctl->ctl_class_srtt[cls]);
++}
++
+ /* G-F19 helper: parse MAX_PATH_ID value from po_payload.
+  * The only writer (xqc_write_max_path_id_to_packet at xqc_packet_out.c:1864)
+  * creates a fresh packet via xqc_write_new_packet and writes a single
+@@ -1790,13 +1871,18 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+         xqc_packet_number_t po_lost_pn = lost_pn;
+         unsigned loss_class = xqc_send_ctl_loss_class(pns, po);
+         if (loss_class) {
+-            xqc_packet_number_t class_acked = send_ctl->ctl_class_largest_acked[loss_class];
+-            xqc_packet_number_t threshold = send_ctl->ctl_reordering_packet_threshold;
+-            po_lost_pn = class_acked != XQC_MAX_UINT64_VALUE && class_acked >= threshold
+-                         ? class_acked - threshold : XQC_MAX_UINT64_VALUE;
++            /* packet threshold in packets of the class: packets of other
++             * classes between them do not count */
++            uint64_t class_acked = send_ctl->ctl_class_acked_seq[loss_class];
++            xqc_packet_number_t threshold = send_ctl->ctl_class_pkt_thresh[loss_class];
++            po_lost_pn = XQC_MAX_UINT64_VALUE;
++            if (po->po_class_seq && class_acked >= po->po_class_seq + threshold) {
++                po_lost_pn = po->po_pkt.pkt_num;
++            }
+             if (send_ctl->ctl_class_latest_rtt[loss_class]) {
+-                po_loss_delay = xqc_max(send_ctl->ctl_class_latest_rtt[loss_class], send_ctl->ctl_srtt);
+-                po_loss_delay += po_loss_delay >> send_ctl->ctl_reordering_time_threshold_shift;
++                po_loss_delay = xqc_max(send_ctl->ctl_class_latest_rtt[loss_class],
++                                        send_ctl->ctl_class_srtt[loss_class]);
++                po_loss_delay += po_loss_delay >> send_ctl->ctl_class_time_shift[loss_class];
+                 po_loss_delay = xqc_max(po_loss_delay, XQC_kGranularity * 1000);
+                 po_lost_send_time = now > po_loss_delay ? now - po_loss_delay : 0;
+             }
+diff --git a/src/transport/xqc_send_ctl.h b/src/transport/xqc_send_ctl.h
+index 82b2e72..45e3aa2 100644
+--- a/src/transport/xqc_send_ctl.h
++++ b/src/transport/xqc_send_ctl.h
+@@ -221,6 +221,16 @@ typedef struct xqc_send_ctl_s {
+      * nothing changes. */
+     xqc_packet_number_t         ctl_class_largest_acked[XQC_LOSS_CLASSES];
+     xqc_usec_t                  ctl_class_latest_rtt[XQC_LOSS_CLASSES];
++    /* Reordering thresholds and smoothed RTT of each class.  The network
++     * reorders classes against each other by design (a higher class
++     * overtakes queued bulk), so spurious losses of one class must not
++     * widen the thresholds, nor the queueing delay of one class lengthen
++     * the loss delay, of another: as with one TCP connection per class. */
++    xqc_packet_number_t         ctl_class_pkt_thresh[XQC_LOSS_CLASSES];
++    xqc_usec_t                  ctl_class_srtt[XQC_LOSS_CLASSES];
++    uint8_t                     ctl_class_time_shift[XQC_LOSS_CLASSES];
++    uint64_t                    ctl_class_sent_seq[XQC_LOSS_CLASSES];
++    uint64_t                    ctl_class_acked_seq[XQC_LOSS_CLASSES];   /* 0 = none */
+ 
+     uint32_t                    ctl_loss_round;
+     uint32_t                    ctl_undo_first_round;
+@@ -345,6 +355,9 @@ void xqc_send_ctl_on_dgram_received(xqc_send_ctl_t *send_ctl, size_t dgram_size)
+ void xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt,
+     xqc_usec_t ack_delay, xqc_usec_t ack_recv_time);
+ 
++void xqc_send_ctl_on_class_spurious_loss(xqc_send_ctl_t *send_ctl, unsigned cls,
++    xqc_usec_t ack_recv_time, xqc_packet_number_t spurious_loss_pktnum,
++    xqc_usec_t spurious_loss_sent_time);
+ void xqc_send_ctl_on_spurious_loss_detected(xqc_send_ctl_t *send_ctl,
+     xqc_pkt_num_space_t pns, xqc_usec_t ack_recv_time,
+     xqc_packet_number_t largest_ack, xqc_packet_number_t spurious_loss_pktnum,

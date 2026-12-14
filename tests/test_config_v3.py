@@ -93,6 +93,52 @@ def test_class_proxies_bound_their_socket_buffers():
     assert "--outbound-send-buffer-size 65536" in script
 
 
+def test_mpquic_lanes_have_congestion_windows_of_their_own():
+    # Every application TCP connection (one class lane) is one classified
+    # stream: give it a window per path, as MPTCP gives each class connection.
+    robot = (ROOT / "bringup/omr-multipath-mqvpn").read_text()
+    assert "config_get_bool lane_cc multipath_extension lane_cc 1" in robot
+    assert 'echo "LaneCongestionControl = $(_bool "$lane_cc")"' in robot
+    server = (ROOT / "bringup/provision-omr-server.py").read_text()
+    assert "DscpPriority = true\nLaneCongestionControl = true\n" in server
+    build = (ROOT / "bringup/build-mqvpn-private.py").read_text()
+    for patch in ("mqvpn-lane-cc.patch", "xquic-lane-cc.patch"):
+        assert build.count(patch) == 3  # hashed, checked and applied
+    xquic = (ROOT / "patches/xquic-lane-cc.patch").read_text()
+    assert "+    int32_t lane_cc_on;" in xquic
+    mqvpn = (ROOT / "patches/mqvpn-lane-cc.patch").read_text()
+    assert "+    out->lane_cc_on = (in->dscp_priority && in->lane_cc) ? 1 : 0;" in mqvpn
+
+
+def test_mpquic_tcp_lane_window_matches_the_mptcp_proxy_buffers():
+    # The Hybrid TCP lane is a local queue in front of the QUIC stream: keep it
+    # near the 64 KiB + 64 KiB the MPTCP class proxies hold (see test above).
+    build = (ROOT / "bringup/build-mqvpn-private.py").read_text()
+    assert build.count("mqvpn-tcp-lane-window.patch") == 3
+    window = (ROOT / "patches/mqvpn-tcp-lane-window.patch").read_text()
+    assert "+#  define MQVPN_LWIP_RCV_SCALE 1" in window
+    assert "+      (98304u)" in window
+
+
+def test_mpquic_loss_detection_state_is_kept_per_class():
+    # DSCP classes are reordered against each other by the network on purpose:
+    # spurious losses and queueing delay of one class must not slow the loss
+    # detection of another (as with one TCP connection per class in MPTCP).
+    build = (ROOT / "bringup/build-mqvpn-private.py").read_text()
+    assert build.count("xquic-class-loss-state.patch") == 3
+    patch = (ROOT / "patches/xquic-class-loss-state.patch").read_text()
+    assert "+    xqc_packet_number_t         ctl_class_pkt_thresh[XQC_LOSS_CLASSES];" in patch
+    assert "+            xqc_packet_number_t threshold = send_ctl->ctl_class_pkt_thresh[loss_class];" in patch
+    assert "+                                        send_ctl->ctl_class_srtt[loss_class]);" in patch
+
+
+def test_mpquic_outer_dscp_override_is_bounded():
+    robot = (ROOT / "bringup/omr-multipath-mqvpn").read_text()
+    assert "config_get outer_dscp multipath_extension outer_dscp '-1'" in robot
+    assert "-1|[0-9]|[1-5][0-9]|6[0-3]) ;;" in robot
+    assert '[ "$outer_dscp" = -1 ] || echo "OuterDscp = $outer_dscp"' in robot
+
+
 def test_auto_peer_interface_never_invents_an_omr_internal_host_acl(tmp_path):
     data = minimal()
     manifest = generate(data, tmp_path)

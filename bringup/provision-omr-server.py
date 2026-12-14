@@ -320,6 +320,7 @@ CC = {transports['mpquic']['congestion_control']}
 AllowClientScheduler = true
 [Advanced]
 DscpPriority = true
+LaneCongestionControl = true
 UdpGso = false
 [Hybrid]
 Enabled = true

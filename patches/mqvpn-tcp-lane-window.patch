@@ -1,0 +1,70 @@
+--- a/src/hybrid/lwip_port/mqvpn_lwip_profile.h
++++ b/src/hybrid/lwip_port/mqvpn_lwip_profile.h
+@@ -91,10 +91,17 @@
+  * high-water would break the "HIGH < TCP_WND" invariant tcp_lane.h relies on.
+  * Guarded below rather than left to produce a subtly wedged backpressure
+  * state at runtime. */
++/* rmw_multipath: scale 1, a 128 KiB window (upstream: 3, 512 KiB).  The
++ * Hybrid TCP lane terminates the application's TCP locally, so this window is
++ * a queue in front of the QUIC stream, not WAN in-flight: a drop-on-congestion
++ * publisher (Zenoh) only drops what does not fit, and 512 KiB of camera images
++ * waited here ~0.3 s at a 13 Mbit/s share (A2, 2026-12-13).  128 KiB is the
++ * order of the 64 KiB + 64 KiB the MPTCP class proxies hold for the same
++ * connection; at a local RTT of ~0.04 ms it does not limit throughput. */
+ #ifndef MQVPN_LWIP_RCV_SCALE
+-#  define MQVPN_LWIP_RCV_SCALE 3
++#  define MQVPN_LWIP_RCV_SCALE 1
+ #endif
+-#if (65535 << MQVPN_LWIP_RCV_SCALE) <= 262144
++#if (65535 << MQVPN_LWIP_RCV_SCALE) <= 98304
+ #  error "MQVPN_LWIP_RCV_SCALE too low: TCP_WND <= BP_HIGH_WATER breaks HIGH < TCP_WND"
+ #endif
+ 
+--- a/src/hybrid/tcp_lane.h
++++ b/src/hybrid/tcp_lane.h
+@@ -307,8 +307,9 @@
+  * time; that guard is the floor until these are derived too. */
+ #ifndef MQVPN_TCP_LANE_BP_HIGH_WATER
+ #  define MQVPN_TCP_LANE_BP_HIGH_WATER                                         \
+-      (262144u) /* 256 KiB — pre-2xx buffering withholds recved beyond this; \
+-                 * above mqproxy's 64 KiB minimum, at half the window. */
++      (98304u) /* 96 KiB (rmw_multipath; upstream 256 KiB) — pre-2xx       \
++                 * buffering withholds recved beyond this; below the 128 KiB \
++                 * window of scale 1 (lwip_port/mqvpn_lwip_profile.h). */
+ #endif
+ #ifndef MQVPN_TCP_LANE_BP_LOW_WATER
+ #  define MQVPN_TCP_LANE_BP_LOW_WATER                                       \
+--- a/tests/check_lwip_profile_invariance.sh
++++ b/tests/check_lwip_profile_invariance.sh
+@@ -58,26 +58,27 @@
+   fi
+ }
+ 
++# rmw_multipath: scale 1 (128 KiB TCP lane window), see mqvpn_lwip_profile.h.
+ check "desktop/router" "" <<'PINS'
+-MQVPN_LWIP_RCV_SCALE|3
++MQVPN_LWIP_RCV_SCALE|1
+ TCP_RCV_SCALE|MQVPN_LWIP_RCV_SCALE
+ MQVPN_LWIP_TCP_PCB_POOL|8192
+ MQVPN_LWIP_TCP_SEG_POOL|8192
+ MEMP_NUM_TCP_PCB|MQVPN_LWIP_TCP_PCB_POOL
+ MEMP_NUM_TCP_SEG|MQVPN_LWIP_TCP_SEG_POOL
+-PBUF_POOL_SIZE|64
++PBUF_POOL_SIZE|32
+ TCP_SND_BUF|(2 * 1024 * 1024)
+ PINS
+ 
+ # Android keeps the pre-v0.14 pools (flow ceiling 256) but the desktop windows.
+ check "Android" "-D__ANDROID__" <<'PINS'
+-MQVPN_LWIP_RCV_SCALE|3
++MQVPN_LWIP_RCV_SCALE|1
+ TCP_RCV_SCALE|MQVPN_LWIP_RCV_SCALE
+ MQVPN_LWIP_TCP_PCB_POOL|512
+ MQVPN_LWIP_TCP_SEG_POOL|2048
+ MEMP_NUM_TCP_PCB|MQVPN_LWIP_TCP_PCB_POOL
+ MEMP_NUM_TCP_SEG|MQVPN_LWIP_TCP_SEG_POOL
+-PBUF_POOL_SIZE|64
++PBUF_POOL_SIZE|32
+ TCP_SND_BUF|(2 * 1024 * 1024)
+ PINS
+ 
