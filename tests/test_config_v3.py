@@ -132,11 +132,38 @@ def test_mpquic_loss_detection_state_is_kept_per_class():
     assert "+                                        send_ctl->ctl_class_srtt[loss_class]);" in patch
 
 
+def test_mpquic_class_lanes_are_spread_like_mptcp_subflows():
+    # MinRTT sends a light class lane (pose, joint states) entirely down the
+    # lowest-RTT path; MPTCP's default scheduler picks the subflow whose queue
+    # drains first.  MPQUIC lanes use that rule (StreamLingerScheduler).
+    robot = (ROOT / "bringup/omr-multipath-mqvpn").read_text()
+    assert "config_get_bool stream_linger multipath_extension stream_linger 1" in robot
+    assert 'echo "StreamLingerScheduler = $(_bool "$stream_linger")"' in robot
+    server = (ROOT / "bringup/provision-omr-server.py").read_text()
+    assert "LaneCongestionControl = true\nStreamLingerScheduler = true\n" in server
+    build = (ROOT / "bringup/build-mqvpn-private.py").read_text()
+    for patch in ("mqvpn-stream-linger-sched.patch", "xquic-stream-linger-sched.patch"):
+        assert build.count(patch) == 3  # hashed, checked and applied
+    xquic = (ROOT / "patches/xquic-stream-linger-sched.patch").read_text()
+    assert "+    int32_t stream_sched_linger;" in xquic
+    assert "+        uint64_t linger = queued * xqc_max(srtt, 1) / xqc_max(cwnd, 1);" in xquic
+    mqvpn = (ROOT / "patches/mqvpn-stream-linger-sched.patch").read_text()
+    assert "+    out->stream_sched_linger = (in->dscp_priority && in->stream_linger) ? 1 : 0;" in mqvpn
+
+
 def test_mpquic_outer_dscp_override_is_bounded():
     robot = (ROOT / "bringup/omr-multipath-mqvpn").read_text()
     assert "config_get outer_dscp multipath_extension outer_dscp '-1'" in robot
     assert "-1|[0-9]|[1-5][0-9]|6[0-3]) ;;" in robot
     assert '[ "$outer_dscp" = -1 ] || echo "OuterDscp = $outer_dscp"' in robot
+
+
+def test_mpquic_transport_class_override_is_bounded_and_default_off():
+    robot = (ROOT / "bringup/omr-multipath-mqvpn").read_text()
+    assert "config_get transport_class_dscp multipath_extension transport_class_dscp '-1'" in robot
+    assert '[ "$transport_class_dscp" = -1 ] || echo "TransportClassDscp = $transport_class_dscp"' in robot
+    mqvpn = (ROOT / "patches/mqvpn-transport-class-dscp.patch").read_text()
+    assert "+    cfg->transport_class_dscp = -1;" in mqvpn
 
 
 def test_auto_peer_interface_never_invents_an_omr_internal_host_acl(tmp_path):

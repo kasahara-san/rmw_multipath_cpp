@@ -1,0 +1,38 @@
+diff --git a/tests/test_tcp_egress.c b/tests/test_tcp_egress.c
+--- a/tests/test_tcp_egress.c
++++ b/tests/test_tcp_egress.c
+@@ -1764,6 +1764,34 @@
+     ASSERT_EQ(egress_slots, 1);
+     ASSERT_EQ(h.egress_fds[0].want_read, 1);
+ 
++    /* Warm the flow up first: xquic takes no more unsent data than the
++     * congestion window can carry (xquic-stream-unsent-window.patch), and a
++     * fresh connection's window (10 packets) is below one budget, so without
++     * this the count below would measure backpressure, not the budget.
++     * 1 MiB through the flow grows the window well past it. */
++    {
++        static uint8_t warm[65536];
++        const size_t warm_total = 1u << 20;
++        size_t warm_sent = 0;
++        memset(warm, 0x5A, sizeof(warm));
++        h.probe.raw_capture = 1;
++        for (int i = 0; i < 5000 && h.probe.raw_recv_len < warm_total; i++) {
++            if (warm_sent < warm_total) {
++                size_t want = warm_total - warm_sent;
++                if (want > sizeof(warm)) want = sizeof(warm);
++                ssize_t k = send(sink.conn_fd, warm, want, MSG_DONTWAIT | MSG_NOSIGNAL);
++                if (k > 0) warm_sent += (size_t)k;
++            }
++            int never = 0;
++            harness_pump_with_sink(&h, &sink, &never, 20);
++        }
++        ASSERT_EQ(h.probe.raw_recv_len, warm_total);
++        int q = -1;
++        ASSERT_EQ(ioctl(egress_fd, FIONREAD, &q), 0);
++        ASSERT_EQ(q, 0);
++    }
++    ASSERT_EQ(h.egress_fds[0].want_read, 1);
++
+     /* One budget plus a little, and deliberately no more: it all has to fit
+      * in the egress socket's receive queue with the sink's own send queue
+      * left empty, or bytes still in flight would trickle in DURING the

@@ -1,0 +1,229 @@
+diff --git a/src/transport/xqc_send_ctl.c b/src/transport/xqc_send_ctl.c
+index d2b930e..e6a155b 100644
+--- a/src/transport/xqc_send_ctl.c
++++ b/src/transport/xqc_send_ctl.c
+@@ -619,6 +619,24 @@ xqc_send_ctl_lane_reset(xqc_send_ctl_t *send_ctl)
+     }
+ }
+ 
++/* The congestion window one stream may fill on this path: its lane's window
++ * with lane CC, the path's window otherwise.  0 for a classified stream whose
++ * lane does not exist yet (it starts at the initial window). */
++uint64_t
++xqc_send_ctl_stream_cwnd(xqc_send_ctl_t *send_ctl, xqc_stream_id_t sid, xqc_bool_t classified)
++{
++    if (send_ctl->ctl_lane_cc_on && classified) {
++        for (int i = 0; i < XQC_LANE_CC_SLOTS; i++) {
++            xqc_lane_cc_t *lane = &send_ctl->ctl_lane_cc[i];
++            if (lane->used && lane->cong && lane->sid == sid) {
++                return send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(lane->cong);
++            }
++        }
++        return 0;
++    }
++    return send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(send_ctl->ctl_cong);
++}
++
+ /* pacing: the lanes together may have more in flight than the path window */
+ uint64_t
+ xqc_send_ctl_lane_cwnd_sum(xqc_send_ctl_t *send_ctl)
+diff --git a/src/transport/xqc_send_ctl.h b/src/transport/xqc_send_ctl.h
+index acd0d43..595c860 100644
+--- a/src/transport/xqc_send_ctl.h
++++ b/src/transport/xqc_send_ctl.h
+@@ -266,6 +266,7 @@ void xqc_send_ctl_lane_on_scheduled(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *
+ void xqc_send_ctl_lane_on_unscheduled(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po);
+ void xqc_send_ctl_lane_reset(xqc_send_ctl_t *send_ctl);
+ uint64_t xqc_send_ctl_lane_cwnd_sum(xqc_send_ctl_t *send_ctl);
++uint64_t xqc_send_ctl_stream_cwnd(xqc_send_ctl_t *send_ctl, xqc_stream_id_t sid, xqc_bool_t classified);
+ 
+ 
+ /*
+diff --git a/src/transport/xqc_stream.c b/src/transport/xqc_stream.c
+index ee94a7a..692e620 100644
+--- a/src/transport/xqc_stream.c
++++ b/src/transport/xqc_stream.c
+@@ -1834,6 +1834,35 @@ xqc_stream_send(xqc_stream_t *stream, unsigned char *send_data, size_t send_data
+             goto do_buff;
+         }
+     }
++    /* The unsent backlog a stream may build, in packets: at most
++     * max_stream_unsent_packets, and no more than the congestion windows the
++     * stream can fill (its lane's on every active path; with no lanes, the
++     * paths').  A Linux TCP send buffer is sized the same way (about two
++     * windows for in flight plus unsent, tcp_sndbuf_expand), so a drop-on-
++     * congestion publisher above sees backpressure after one window of
++     * unsent data, as over MPTCP, instead of a fixed count that is a whole
++     * camera frame at a few Mbit/s. */
++    uint64_t unsent_cap = conn->conn_settings.max_stream_unsent_packets;
++    if (unsent_cap) {
++        uint64_t window = 0, active = 0;
++        xqc_list_head_t *ppos;
++        xqc_list_for_each(ppos, &conn->conn_paths_list) {
++            xqc_path_ctx_t *path = xqc_list_entry(ppos, xqc_path_ctx_t, path_list);
++            if (path->path_state == XQC_PATH_STATE_ACTIVE && path->path_send_ctl) {
++                uint64_t w = xqc_send_ctl_stream_cwnd(path->path_send_ctl,
++                                                      stream->stream_id, stream->qos_valid);
++                window += w ? w : XQC_STREAM_UNSENT_MIN_PACKETS * XQC_MSS;
++                active++;
++            }
++        }
++        /* no active path yet (handshake): no window to go by */
++        if (active) {
++            uint64_t window_packets = (window + XQC_MSS - 1) / XQC_MSS;
++            window_packets = xqc_max(window_packets, XQC_STREAM_UNSENT_MIN_PACKETS);
++            unsent_cap = xqc_min(unsent_cap, window_packets);
++        }
++    }
++
+     while (offset < send_data_size || fin_only) {
+         if (pkt_type == XQC_PTYPE_SHORT_HEADER) {
+             ret = xqc_stream_do_send_flow_ctl(stream);
+@@ -1843,16 +1872,15 @@ xqc_stream_send(xqc_stream_t *stream, unsigned char *send_data, size_t send_data
+             }
+         }
+ 
+-        if (conn->conn_settings.max_stream_unsent_packets
++        if (unsent_cap
+             && xqc_send_queue_get_unsent_packets_num(conn->conn_send_queue)
+-                   >= conn->conn_settings.max_stream_unsent_packets
++                   >= unsent_cap
+             /* the cap holds per urgency: only as urgent or more urgent
+                unsent packets keep a stream with a class from writing */
+             && (!stream->qos_valid
+                 || (xqc_send_queue_count_unsent_upto_urgency(
+-                        conn->conn_send_queue, stream->qos_urgency,
+-                        conn->conn_settings.max_stream_unsent_packets)
+-                    >= conn->conn_settings.max_stream_unsent_packets
++                        conn->conn_send_queue, stream->qos_urgency, unsent_cap)
++                    >= unsent_cap
+                     /* a classified stream with only a few packets of its
+                        own queued may still write: a bulk stream of the same
+                        urgency filling the cap must not shut the others out
+diff --git a/src/transport/xqc_stream.h b/src/transport/xqc_stream.h
+index 2d6ad2d..faeeb7f 100644
+--- a/src/transport/xqc_stream.h
++++ b/src/transport/xqc_stream.h
+@@ -7,6 +7,8 @@
+ 
+ /* unsent packets a classified stream may always keep queued, cap or not */
+ #define XQC_STREAM_FAIR_SHARE_PACKETS 16
++/* floor of the window-sized unsent cap: Linux TCP_INIT_CWND */
++#define XQC_STREAM_UNSENT_MIN_PACKETS 10
+ 
+ #include <xquic/xquic_typedef.h>
+ #include <xquic/xquic.h>
+diff --git a/tests/unittest/main.c b/tests/unittest/main.c
+index 647bd13..ed5f937 100644
+--- a/tests/unittest/main.c
++++ b/tests/unittest/main.c
+@@ -381,6 +381,7 @@ main(int argc, char *argv[])
+         || !CU_add_test(pSuite, "xqc_test_conn_early_data_reject", xqc_test_conn_early_data_reject)
+         || !CU_add_test(pSuite, "xqc_test_conn_early_data_reject_flow_ctl", xqc_test_conn_early_data_reject_flow_ctl)
+         || !CU_add_test(pSuite, "xqc_test_conn_stream_unsent_cap", xqc_test_conn_stream_unsent_cap)
++        || !CU_add_test(pSuite, "xqc_test_conn_stream_unsent_cap_window", xqc_test_conn_stream_unsent_cap_window)
+         || !CU_add_test(pSuite, "xqc_test_conn_closed_path_perf_class", xqc_test_conn_closed_path_perf_class)
+         || !CU_add_test(pSuite, "xqc_test_conn_open_path_perf_class", xqc_test_conn_open_path_perf_class)
+         || !CU_add_test(pSuite, "xqc_test_conn_closed_path_leaves_path_list", xqc_test_conn_closed_path_leaves_path_list)
+diff --git a/tests/unittest/xqc_conn_test.c b/tests/unittest/xqc_conn_test.c
+index 25e96da..42d7483 100644
+--- a/tests/unittest/xqc_conn_test.c
++++ b/tests/unittest/xqc_conn_test.c
+@@ -11,6 +11,7 @@
+ #include "src/transport/xqc_client.h"
+ #include "src/transport/xqc_defs.h"
+ #include "src/transport/xqc_stream.h"
++#include "src/congestion_control/xqc_cubic.h"
+ #include "src/transport/xqc_timer.h"
+ #include "xquic/xquic_typedef.h"
+ #include "src/common/xqc_str.h"
+@@ -1612,6 +1613,7 @@ xqc_test_conn_stream_unsent_cap()
+     memset(&cs, 0, sizeof(cs));
+     cs.proto_version = XQC_VERSION_V1;
+     cs.max_stream_unsent_packets = cap;
++    cs.cong_ctrl_callback = xqc_cubic_cb;
+ 
+     xqc_conn_ssl_config_t ssl_cfg;
+     memset(&ssl_cfg, 0, sizeof(ssl_cfg));
+@@ -1621,6 +1623,8 @@ xqc_test_conn_stream_unsent_cap()
+     xqc_connection_t *conn = xqc_engine_conns_hash_find(engine, cid, 's');
+     CU_ASSERT_FATAL(conn != NULL);
+     conn->conn_flag |= XQC_CONN_FLAG_CAN_SEND_1RTT;
++    /* a window above the cap: the configured cap is what binds here */
++    ((xqc_cubic_t *)conn->conn_initial_path->path_send_ctl->ctl_cong)->cwnd = 100 * XQC_MSS;
+ 
+     xqc_stream_t *s = xqc_create_stream_with_conn(conn, XQC_UNDEFINE_STREAM_ID,
+                                                   XQC_CLI_BID, NULL, NULL);
+@@ -1642,6 +1646,60 @@ xqc_test_conn_stream_unsent_cap()
+ }
+ 
+ 
++/*
++ * With an active path the unsent cap follows the congestion window the stream
++ * can fill (as a Linux TCP send buffer does), floored at 10 packets and never
++ * above max_stream_unsent_packets.
++ */
++static uint64_t
++xqc_test_unsent_after_write(uint64_t cwnd_bytes, uint32_t cap)
++{
++    xqc_engine_t *engine = test_create_engine();
++    CU_ASSERT_FATAL(engine != NULL);
++    xqc_conn_settings_t cs;
++    memset(&cs, 0, sizeof(cs));
++    cs.proto_version = XQC_VERSION_V1;
++    cs.max_stream_unsent_packets = cap;
++    cs.cong_ctrl_callback = xqc_cubic_cb;
++    xqc_conn_ssl_config_t ssl_cfg;
++    memset(&ssl_cfg, 0, sizeof(ssl_cfg));
++    const xqc_cid_t *cid = xqc_connect(engine, &cs, NULL, 0, "", 0, &ssl_cfg, NULL, 0,
++                                       "transport", NULL);
++    CU_ASSERT_FATAL(cid != NULL);
++    xqc_connection_t *conn = xqc_engine_conns_hash_find(engine, cid, 's');
++    CU_ASSERT_FATAL(conn != NULL);
++    conn->conn_flag |= XQC_CONN_FLAG_CAN_SEND_1RTT;
++    xqc_path_ctx_t *path = conn->conn_initial_path;
++    path->path_state = XQC_PATH_STATE_ACTIVE;
++    ((xqc_cubic_t *)path->path_send_ctl->ctl_cong)->cwnd = cwnd_bytes;
++
++    xqc_stream_t *s = xqc_create_stream_with_conn(conn, XQC_UNDEFINE_STREAM_ID,
++                                                  XQC_CLI_BID, NULL, NULL);
++    CU_ASSERT_FATAL(s != NULL);
++    s->stream_flag |= XQC_STREAM_FLAG_HAS_H3;
++    static unsigned char buf[256 * 1024];
++    uint64_t before = xqc_send_queue_get_unsent_packets_num(conn->conn_send_queue);
++    CU_ASSERT(xqc_stream_send(s, buf, sizeof(buf), 0) > 0);
++    uint64_t unsent = xqc_send_queue_get_unsent_packets_num(conn->conn_send_queue) - before;
++    xqc_engine_destroy(engine);
++    return unsent;
++}
++
++void
++xqc_test_conn_stream_unsent_cap_window()
++{
++    /* 4-packet window: the floor (10) */
++    uint64_t small = xqc_test_unsent_after_write(4 * XQC_MSS, 128);
++    CU_ASSERT(small >= 10 && small <= 11);
++    /* 30-packet window under a 128 cap: the window */
++    uint64_t mid = xqc_test_unsent_after_write(30 * XQC_MSS, 128);
++    CU_ASSERT(mid >= 30 && mid <= 31);
++    /* 300-packet window: the configured cap */
++    uint64_t big = xqc_test_unsent_after_write(300 * XQC_MSS, 128);
++    CU_ASSERT(big >= 128 && big <= 129);
++}
++
++
+ /*
+  * A closing path stays in conn_paths_list until it is closed (a closed path
+  * moves to conn_closed_paths_list), and the minrtt, backup and backup_fec
+diff --git a/tests/unittest/xqc_conn_test.h b/tests/unittest/xqc_conn_test.h
+index b96a089..adcc76c 100644
+--- a/tests/unittest/xqc_conn_test.h
++++ b/tests/unittest/xqc_conn_test.h
+@@ -17,6 +17,7 @@ void xqc_test_conn_pmtud_legacy_compatibility();
+ void xqc_test_conn_early_data_reject();
+ void xqc_test_conn_early_data_reject_flow_ctl();
+ void xqc_test_conn_stream_unsent_cap();
++void xqc_test_conn_stream_unsent_cap_window();
+ void xqc_test_conn_closed_path_perf_class(void);
+ void xqc_test_conn_open_path_perf_class(void);
+ void xqc_test_conn_closed_path_leaves_path_list(void);

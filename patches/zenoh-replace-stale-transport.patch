@@ -1,5 +1,19 @@
---- a/io/zenoh-transport/src/unicast/manager.rs	2026-12-08 14:31:00.162232876 +0900
-+++ b/io/zenoh-transport/src/unicast/manager.rs	2026-12-11 01:59:49.373172677 +0900
+--- a/io/zenoh-transport/src/unicast/lowlatency/transport.rs
++++ b/io/zenoh-transport/src/unicast/lowlatency/transport.rs
+@@ -148,7 +148,10 @@
+         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
+         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
+         drop(status_guard);
+-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
++        let _ = self
++            .manager
++            .del_transport_unicast_instance(&self.config.zid, self as *const Self as *const () as usize)
++            .await;
+         Ok(())
+     }
+ 
+--- a/io/zenoh-transport/src/unicast/manager.rs
++++ b/io/zenoh-transport/src/unicast/manager.rs
 @@ -29,7 +29,7 @@
  use zenoh_crypto::PseudoRng;
  use zenoh_link::*;
@@ -9,14 +23,13 @@
      transport::{close, TransportSn},
  };
  use zenoh_result::{bail, zerror, ZResult};
-@@ -787,6 +787,17 @@
+@@ -787,6 +787,29 @@
          Ok(t)
      }
  
 +    /// rmw_multipath: a reliable WAN link with an explicit priority range that
 +    /// includes Control.  Local links without a range keep upstream behavior.
-+    fn opens_new_peer_transport(link: &LinkUnicastWithOpenAck) -> bool {
-+        let link = link.link.link();
++    fn carries_control(link: &Link) -> bool {
 +        link.reliability != Some(Reliability::BestEffort)
 +            && link
 +                .priorities
@@ -24,18 +37,37 @@
 +                .is_some_and(|range| range.contains(&Priority::Control))
 +    }
 +
++    /// rmw_multipath: a new control link starts a new peer transport only when
++    /// the existing transport has already lost its own control link.  While
++    /// that link is alive the transport is current, and the new link comes
++    /// from a duplicate connector of the same endpoint (native reconnection
++    /// and a recovery retry can both run after a VPN restart).  Replacing the
++    /// live transport then closes the other connector's link, whose
++    /// reconnection replaces this one in turn: the two connectors destroy each
++    /// other's transport every round trip and nothing is delivered until a
++    /// Router restarts.  Join such a duplicate as upstream does.
++    fn replaces_stale_transport(new_link: &Link, existing_links: &[Link]) -> bool {
++        Self::carries_control(new_link) && !existing_links.iter().any(Self::carries_control)
++    }
++
      pub(super) async fn init_transport_unicast(
          &self,
          config: TransportConfigUnicast,
-@@ -798,6 +809,53 @@
+@@ -798,6 +821,59 @@
          let init_result = {
              let guard = zasynclock!(self.state.unicast.transports);
              match guard.get(&config.zid) {
-+                Some(transport) if Self::opens_new_peer_transport(&link) => {
++                Some(transport)
++                    if Self::replaces_stale_transport(
++                        &link.link.link(),
++                        &transport.get_links(),
++                    ) =>
++                {
 +                    // rmw_multipath: the opener establishes the link carrying
 +                    // the Control priority first and rebuilds the whole peer
 +                    // transport whenever it loses that link, so a new control
-+                    // link means the peer has started a new transport.  The
++                    // link while this side has no live control link means the
++                    // peer has started a new transport.  The
 +                    // initial SN is the same for every attempt and cannot tell
 +                    // a new transport from an added link.  When an old link of
 +                    // the peer is still alive here (for example a bulk class
@@ -81,3 +113,127 @@
                  Some(transport) => {
                      let transport = transport.clone();
                      drop(guard);
+@@ -924,15 +1000,30 @@
+             .collect()
+     }
+ 
+-    pub(super) async fn del_transport_unicast(&self, peer: &ZenohIdProto) -> ZResult<()> {
+-        zasynclock!(self.state.unicast.transports)
+-            .remove(peer)
+-            .ok_or_else(|| {
+-                let e = zerror!("Can not delete the transport of peer: {}", peer);
+-                tracing::trace!("{}", e);
+-                e
+-            })?;
+-        Ok(())
++    /// rmw_multipath: remove `peer`'s entry only while it is still `instance`.
++    /// A transport that finishes closing after its replacement was registered
++    /// must not unregister the replacement (which would orphan a live
++    /// transport and let the next link of the peer build yet another one).
++    pub(super) async fn del_transport_unicast_instance(
++        &self,
++        peer: &ZenohIdProto,
++        instance: usize,
++    ) -> ZResult<()> {
++        let mut guard = zasynclock!(self.state.unicast.transports);
++        match guard.get(peer) {
++            Some(transport) if Arc::as_ptr(transport) as *const () as usize == instance => {
++                guard.remove(peer);
++                Ok(())
++            }
++            Some(_) => {
++                tracing::warn!(
++                    "Closed transport of peer {} is no longer registered: keeping its replacement",
++                    peer
++                );
++                Ok(())
++            }
++            None => bail!("Can not delete the transport of peer: {}", peer),
++        }
+     }
+ 
+     pub(crate) async fn handle_new_link_unicast(&self, link: LinkUnicast) {
+@@ -979,3 +1070,69 @@
+         self.state.unicast.authenticator.clone()
+     }
+ }
++
++#[cfg(test)]
++mod rmw_multipath_stale_transport_tests {
++    use zenoh_link::Link;
++    use zenoh_protocol::core::{PriorityRange, Reliability};
++
++    use super::TransportManager;
++
++    fn link(port: u16, priorities: Option<(u8, u8)>, reliability: Option<Reliability>) -> Link {
++        let locator = format!("tcp/10.249.0.1:{port}").parse().unwrap();
++        Link {
++            src: format!("tcp/10.200.0.1:{}", u32::from(port) + 10000).parse().unwrap(),
++            dst: locator,
++            group: None,
++            mtu: 1500,
++            is_streamed: true,
++            interfaces: vec![],
++            auth_identifier: zenoh_link::LinkAuthId::Tcp,
++            priorities: priorities.map(|(start, end)| {
++                PriorityRange::new(start.try_into().unwrap()..=end.try_into().unwrap())
++            }),
++            reliability,
++        }
++    }
++
++    fn control(port: u16) -> Link {
++        link(port, Some((0, 1)), Some(Reliability::Reliable))
++    }
++
++    fn bulk(port: u16) -> Link {
++        link(port, Some((5, 5)), Some(Reliability::Reliable))
++    }
++
++    #[test]
++    fn new_control_link_replaces_transport_left_with_only_bulk_lanes() {
++        assert!(TransportManager::replaces_stale_transport(
++            &control(28000),
++            &[bulk(28003)]
++        ));
++    }
++
++    #[test]
++    fn duplicate_control_link_joins_live_transport() {
++        assert!(!TransportManager::replaces_stale_transport(
++            &control(28000),
++            &[control(28000), bulk(28003)]
++        ));
++    }
++
++    #[test]
++    fn non_control_link_never_replaces() {
++        assert!(!TransportManager::replaces_stale_transport(&bulk(28003), &[]));
++        assert!(!TransportManager::replaces_stale_transport(
++            &link(28000, None, None),
++            &[bulk(28003)]
++        ));
++    }
++
++    #[test]
++    fn best_effort_link_is_not_a_control_link() {
++        let datagram = link(28000, Some((0, 7)), Some(Reliability::BestEffort));
++        assert!(!TransportManager::replaces_stale_transport(&datagram, &[bulk(28003)]));
++        assert!(TransportManager::replaces_stale_transport(&control(28000), &[datagram]));
++    }
++}
++
+--- a/io/zenoh-transport/src/unicast/universal/transport.rs
++++ b/io/zenoh-transport/src/unicast/universal/transport.rs
+@@ -178,7 +178,10 @@
+         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
+         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
+         drop(status_guard);
+-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
++        let _ = self
++            .manager
++            .del_transport_unicast_instance(&self.config.zid, self as *const Self as *const () as usize)
++            .await;
+         Ok(())
+     }
+ 

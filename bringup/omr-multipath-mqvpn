@@ -29,7 +29,7 @@ config_load() {
 
 start_service() {
     local enabled binary ca_file endpoints dscp_priority udp_gso insecure server_name
-    local lane_cc outer_dscp
+    local lane_cc stream_linger outer_dscp transport_class_dscp
     local control_port control_addr control_listen
     config_load mqvpn
     config_get_bool enabled settings enable 0
@@ -42,12 +42,22 @@ start_service() {
     # A congestion window per class lane (one application TCP connection) and
     # path, as MPTCP has one per class connection.
     config_get_bool lane_cc multipath_extension lane_cc 1
+    # Class lanes take the path whose queue of the lane drains first, the
+    # rule of the Linux MPTCP default scheduler, instead of MinRTT.
+    config_get_bool stream_linger multipath_extension stream_linger 1
     # Experiments only: one outer DSCP for every classified packet, so the
     # classes are ordered by the transport alone (-1: each class's DSCP).
     config_get outer_dscp multipath_extension outer_dscp '-1'
     case "$outer_dscp" in
         -1|[0-9]|[1-5][0-9]|6[0-3]) ;;
         *) logger -t multipath-mqvpn 'invalid outer_dscp'; return 1 ;;
+    esac
+    # Experiments only: every class flow is one transport class (urgency and
+    # outer DSCP), as with priority OFF; lanes and scheduler stay (-1: off).
+    config_get transport_class_dscp multipath_extension transport_class_dscp '-1'
+    case "$transport_class_dscp" in
+        -1|[0-9]|[1-5][0-9]|6[0-3]) ;;
+        *) logger -t multipath-mqvpn 'invalid transport_class_dscp'; return 1 ;;
     esac
     config_get insecure server insecure 'missing'
     config_get server_name server server_name ''
@@ -101,7 +111,9 @@ start_service() {
         echo '[Advanced]'
         echo "DscpPriority = $(_bool "$dscp_priority")"
         echo "LaneCongestionControl = $(_bool "$lane_cc")"
+        echo "StreamLingerScheduler = $(_bool "$stream_linger")"
         [ "$outer_dscp" = -1 ] || echo "OuterDscp = $outer_dscp"
+        [ "$transport_class_dscp" = -1 ] || echo "TransportClassDscp = $transport_class_dscp"
         echo "UdpGso = $(_bool "$udp_gso")"
         echo "PathEndpointsFile = $endpoints"
     } >> "$CONF"

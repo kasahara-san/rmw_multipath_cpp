@@ -1,0 +1,144 @@
+diff --git a/include/xquic/xquic.h b/include/xquic/xquic.h
+index 9594e04..b3e074d 100644
+--- a/include/xquic/xquic.h
++++ b/include/xquic/xquic.h
+@@ -1542,6 +1542,16 @@ typedef struct xqc_conn_settings_s {
+      * reno) only; ignored for BBR.  Default 0.
+      */
+     int32_t lane_cc_on;
++    /**
++     * rmw_multipath: path choice for the packets of classified streams
++     * (lanes).  0 (default): the scheduler's own choice (WLB: MinRTT).
++     * 1: the earliest-completion rule of the Linux MPTCP default scheduler
++     * (mptcp_subflow_get_send): the path whose queue of this lane -- bytes
++     * in flight and scheduled -- drains first at its rate (cwnd / srtt),
++     * so a light lane is spread over the paths instead of piling onto the
++     * lowest-RTT one.  Used by the WLB scheduler.
++     */
++    int32_t stream_sched_linger;
+     /** limit of anti-amplification, default 5 */
+     uint32_t anti_amplification_limit;
+     /**
+diff --git a/src/transport/scheduler/xqc_scheduler_wlb.c b/src/transport/scheduler/xqc_scheduler_wlb.c
+index e82fff4..bd5b8f1 100644
+--- a/src/transport/scheduler/xqc_scheduler_wlb.c
++++ b/src/transport/scheduler/xqc_scheduler_wlb.c
+@@ -1052,6 +1052,86 @@ wlb_minrtt_fallback(xqc_connection_t *conn, xqc_packet_out_t *packet_out,
+     return best_path;
+ }
+ 
++/* rmw_multipath: path of a packet of a classified stream (a lane, one
++ * application TCP connection of one traffic class) by the rule of the Linux
++ * MPTCP default scheduler (net/mptcp/protocol.c, mptcp_subflow_get_send):
++ * take the path whose queued bytes would be flushed first,
++ *     linger = queued / rate,  rate = cwnd / srtt.
++ * The lane's own window, bytes in flight and scheduled bytes on the path are
++ * used (as MPTCP uses those of the subflow of that connection), and the
++ * class's smoothed RTT on the path (the RTT of that subflow); a path without
++ * lane state uses the path's.  Ties -- typically every path empty -- go to
++ * the lower RTT.  MinRTT instead sends a lane that never fills its window
++ * (a light, latency-sensitive class) entirely down one path, whose share of
++ * a priority queue it then overruns, while the other paths stay idle. */
++static xqc_path_ctx_t *
++wlb_linger_select(xqc_connection_t *conn, xqc_packet_out_t *packet_out,
++                  int check_cwnd, xqc_bool_t *cc_blocked)
++{
++    xqc_path_ctx_t *best_path = NULL;
++    uint64_t best_linger = UINT64_MAX, best_srtt = UINT64_MAX;
++    xqc_bool_t reached_cwnd_check = XQC_FALSE;
++    xqc_list_head_t *pos, *next;
++    xqc_path_ctx_t *path;
++    unsigned cls = xqc_send_ctl_loss_class(XQC_PNS_APP_DATA, packet_out);
++
++    if (cc_blocked) {
++        *cc_blocked = XQC_FALSE;
++    }
++
++    xqc_list_for_each_safe(pos, next, &conn->conn_paths_list) {
++        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
++        xqc_send_ctl_t *ctl = path->path_send_ctl;
++
++        if (path->path_state != XQC_PATH_STATE_ACTIVE
++            || path->app_path_status == XQC_APP_PATH_STATUS_FROZEN
++            || (path->path_flag & XQC_PATH_FLAG_SOCKET_ERROR)
++            || ctl == NULL)
++        {
++            continue;
++        }
++        if (xqc_send_ctl_get_effective_pto_count(ctl) >= WLB_PTO_EVICT_THRESH) {
++            continue;
++        }
++        if (!reached_cwnd_check) {
++            reached_cwnd_check = XQC_TRUE;
++            if (cc_blocked) {
++                *cc_blocked = XQC_TRUE;
++            }
++        }
++        if (!xqc_scheduler_check_path_can_send(path, packet_out, check_cwnd)) {
++            continue;
++        }
++        if (cc_blocked) {
++            *cc_blocked = XQC_FALSE;
++        }
++
++        uint64_t queued, cwnd;
++        xqc_lane_cc_t *lane = xqc_send_ctl_lane_of(ctl, packet_out, XQC_FALSE);
++        if (lane != NULL && lane->cong != NULL) {
++            queued = (uint64_t)lane->inflight + lane->scheduled;
++            cwnd = ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(lane->cong);
++        } else {
++            queued = ctl->ctl_bytes_in_flight + path->path_schedule_bytes;
++            cwnd = ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(ctl->ctl_cong);
++        }
++        uint64_t srtt = (cls && ctl->ctl_class_srtt[cls]) ? ctl->ctl_class_srtt[cls]
++                                                           : xqc_send_ctl_get_srtt(ctl);
++        uint64_t linger = queued * xqc_max(srtt, 1) / xqc_max(cwnd, 1);
++
++        xqc_log(conn->log, XQC_LOG_DEBUG,
++                "|wlb|linger|path:%ui|cls:%ud|queued:%ui|cwnd:%ui|srtt:%ui|linger:%ui|",
++                path->path_id, cls, queued, cwnd, srtt, linger);
++
++        if (linger < best_linger || (linger == best_linger && srtt < best_srtt)) {
++            best_linger = linger;
++            best_srtt = srtt;
++            best_path = path;
++        }
++    }
++    return best_path;
++}
++
+ /* ================================================================
+  *  Scheduler callback interface
+  * ================================================================ */
+@@ -1237,6 +1317,11 @@ xqc_wlb_scheduler_get_path(void *scheduler,
+      * a missed aggregation -- netem-shaped, the stream lane reaches ~96% of
+      * the sum of its single-path legs on MinRTT. */
+     if (packet_out->po_flow_hash == 0) {
++        if (conn->conn_settings.stream_sched_linger
++            && xqc_send_ctl_is_lane_packet(packet_out))
++        {
++            return wlb_linger_select(conn, packet_out, check_cwnd, cc_blocked);
++        }
+         return wlb_minrtt_fallback(conn, packet_out, check_cwnd, reinject, cc_blocked);
+     }
+ 
+diff --git a/src/transport/xqc_conn.c b/src/transport/xqc_conn.c
+index 71cc02c..b745003 100644
+--- a/src/transport/xqc_conn.c
++++ b/src/transport/xqc_conn.c
+@@ -56,6 +56,7 @@ xqc_conn_settings_t internal_default_conn_settings = {
+                                               XQC_MULTIPATH_10 for backward interop */
+     .spurious_loss_detect_on = 0,
+     .lane_cc_on = 0,
++    .stream_sched_linger = 0,
+     .anti_amplification_limit = XQC_DEFAULT_ANTI_AMPLIFICATION_LIMIT,
+     .keyupdate_pkt_threshold = 0,
+     .max_pkt_out_size = XQC_PACKET_OUT_SIZE,
+@@ -197,6 +198,7 @@ xqc_server_set_conn_settings(xqc_engine_t *engine, const xqc_conn_settings_t *se
+     engine->default_conn_settings.spurious_loss_detect_on =
+         settings->spurious_loss_detect_on;
+     engine->default_conn_settings.lane_cc_on = settings->lane_cc_on;
++    engine->default_conn_settings.stream_sched_linger = settings->stream_sched_linger;
+     engine->default_conn_settings.datagram_force_retrans_on =
+         settings->datagram_force_retrans_on;
+     engine->default_conn_settings.enable_pmtud = settings->enable_pmtud;

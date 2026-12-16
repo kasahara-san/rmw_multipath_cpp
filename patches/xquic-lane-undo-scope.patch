@@ -1,0 +1,76 @@
+diff --git a/src/transport/xqc_send_ctl.c b/src/transport/xqc_send_ctl.c
+index 5f756d9..d2b930e 100644
+--- a/src/transport/xqc_send_ctl.c
++++ b/src/transport/xqc_send_ctl.c
+@@ -577,6 +577,7 @@ xqc_send_ctl_lane_of(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po, xqc_bool_t
+     lane->gen++;
+     lane->inflight = 0;
+     lane->scheduled = 0;
++    lane->reduced_round = 0;
+     lane->last_used = xqc_monotonic_timestamp();
+     xqc_log(conn->log, XQC_LOG_INFO, "|lane cc|path:%ui|slot:%d|stream:%ui|gen:%ud|",
+             send_ctl->ctl_path->path_id, (int)(lane - send_ctl->ctl_lane_cc),
+@@ -633,14 +634,18 @@ xqc_send_ctl_lane_cwnd_sum(xqc_send_ctl_t *send_ctl)
+ }
+ 
+ static void
+-xqc_send_ctl_lane_on_lost(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po)
++xqc_send_ctl_lane_on_lost(xqc_send_ctl_t *send_ctl, xqc_packet_out_t *po, uint32_t loss_round)
+ {
+     if (!(po->po_flag & XQC_POF_IN_FLIGHT)) {
+         return;
+     }
+     xqc_lane_cc_t *lane = xqc_send_ctl_lane_by_ref(send_ctl, po->po_lane_slot, po->po_lane_gen);
+     if (lane != NULL && send_ctl->ctl_cong_callback->xqc_cong_ctl_on_lost) {
++        uint64_t before = send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(lane->cong);
+         send_ctl->ctl_cong_callback->xqc_cong_ctl_on_lost(lane->cong, po->po_sent_time);
++        if (send_ctl->ctl_cong_callback->xqc_cong_ctl_get_cwnd(lane->cong) < before) {
++            lane->reduced_round = loss_round;
++        }
+     }
+ }
+ 
+@@ -650,9 +655,18 @@ xqc_send_ctl_lane_undo(xqc_send_ctl_t *send_ctl)
+     if (!send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction) {
+         return;
+     }
++    /* The path proved spurious every loss of the rounds since
++     * ctl_undo_first_round.  Undo only the lanes whose last reduction came
++     * from those rounds: a lane cut by an earlier, real loss (a bulk lane
++     * whose packets the bottleneck dropped) keeps its reduction, as its own
++     * TCP connection would. */
+     for (int i = 0; i < XQC_LANE_CC_SLOTS; i++) {
+-        if (send_ctl->ctl_lane_cc[i].used && send_ctl->ctl_lane_cc[i].cong) {
+-            send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction(send_ctl->ctl_lane_cc[i].cong);
++        xqc_lane_cc_t *lane = &send_ctl->ctl_lane_cc[i];
++        if (lane->used && lane->cong && lane->reduced_round != 0
++            && lane->reduced_round >= send_ctl->ctl_undo_first_round)
++        {
++            send_ctl->ctl_cong_callback->xqc_cong_ctl_undo_reduction(lane->cong);
++            lane->reduced_round = 0;
+         }
+     }
+ }
+@@ -1976,7 +1990,7 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+                     }   
+                 }
+                 
+-                xqc_send_ctl_lane_on_lost(send_ctl, po);
++                xqc_send_ctl_lane_on_lost(send_ctl, po, loss_round);
+                 xqc_send_ctl_decrease_inflight(conn, po);
+ 
+                 if (po->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+diff --git a/src/transport/xqc_send_ctl.h b/src/transport/xqc_send_ctl.h
+index 45e3aa2..acd0d43 100644
+--- a/src/transport/xqc_send_ctl.h
++++ b/src/transport/xqc_send_ctl.h
+@@ -52,6 +52,9 @@ typedef struct xqc_lane_cc_s {
+     uint32_t                    scheduled;
+     xqc_usec_t                  last_used;
+     void                       *cong;
++    /* loss round of the lane's last window reduction (0: none): a proven
++     * spurious loss episode undoes only the reductions it caused */
++    uint32_t                    reduced_round;
+ } xqc_lane_cc_t;
+ 
+ typedef struct {

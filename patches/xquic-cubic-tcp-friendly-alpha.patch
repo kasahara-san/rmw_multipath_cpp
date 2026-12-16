@@ -1,0 +1,95 @@
+diff --git a/src/congestion_control/xqc_cubic.c b/src/congestion_control/xqc_cubic.c
+index 0f1db2f..dee84a2 100644
+--- a/src/congestion_control/xqc_cubic.c
++++ b/src/congestion_control/xqc_cubic.c
+@@ -221,10 +221,18 @@ xqc_cubic_on_ack(void *cong_ctl, xqc_packet_out_t *po, xqc_usec_t now)
+ 
+     } else {
+         /* congestion avoidance */
++        /* The TCP-friendly estimate (RFC 8312 Section 4.2, Linux tcp_cubic
++         * tcp_friendliness) grows by alpha = 3 * (1 - beta) / (1 + beta)
++         * segments per RTT, not 1: with beta 0.7 a Reno-rate increase made
++         * this CUBIC need about twice the loss rate of a TCP CUBIC flow to
++         * settle at the same rate, so at a shared bottleneck it took twice
++         * the drops (small windows, where this region rules). */
+         cubic->tcp_cwnd_cnt += acked_bytes;
+-        if (cubic->tcp_cwnd_cnt >= cubic->tcp_cwnd) {
++        uint64_t per_mss = cubic->tcp_cwnd * (XQC_CUBIC_BETA_SCALE + XQC_CUBIC_BETA)
++                           / (3 * (XQC_CUBIC_BETA_SCALE - XQC_CUBIC_BETA));
++        while (per_mss > 0 && cubic->tcp_cwnd_cnt >= per_mss) {
++            cubic->tcp_cwnd_cnt -= per_mss;
+             cubic->tcp_cwnd += XQC_CUBIC_MSS;
+-            cubic->tcp_cwnd_cnt = 0;
+         }
+         xqc_cubic_update(cong_ctl, acked_bytes, now);
+     }
+diff --git a/tests/unittest/main.c b/tests/unittest/main.c
+index 1783635..647bd13 100644
+--- a/tests/unittest/main.c
++++ b/tests/unittest/main.c
+@@ -468,6 +468,8 @@ main(int argc, char *argv[])
+                         xqc_test_cubic_reordered_ack_in_recovery)
+         || !CU_add_test(pSuite, "xqc_test_cubic_undo_spurious_reduction",
+                         xqc_test_cubic_undo_spurious_reduction)
++        || !CU_add_test(pSuite, "xqc_test_cubic_tcp_friendly_alpha",
++                        xqc_test_cubic_tcp_friendly_alpha)
+         || !CU_add_test(pSuite, "xqc_test_bbr_init_cwnd",
+                         xqc_test_bbr_init_cwnd)
+         || !CU_add_test(pSuite, "xqc_test_bbr_init_cwnd_override",
+diff --git a/tests/unittest/xqc_cubic_test.c b/tests/unittest/xqc_cubic_test.c
+index f2dc976..082f0b3 100644
+--- a/tests/unittest/xqc_cubic_test.c
++++ b/tests/unittest/xqc_cubic_test.c
+@@ -272,3 +272,41 @@ xqc_test_cubic_undo_spurious_reduction()
+     xqc_cubic_cb.xqc_cong_ctl_undo_reduction(&cubic);
+     CU_ASSERT_EQUAL(cubic.cwnd, cubic.min_cwnd);
+ }
++
++/* RFC 8312 Section 4.2 / Linux tcp_cubic: in congestion avoidance the
++ * TCP-friendly window grows by 3 * (1 - beta) / (1 + beta) (about 0.53)
++ * segments per window of ACKed bytes, not by one. */
++void
++xqc_test_cubic_tcp_friendly_alpha()
++{
++    xqc_cubic_t       cubic;
++    xqc_cc_params_t   params;
++    xqc_packet_out_t  po;
++    uint64_t          w = 10 * XQC_CUBIC_TEST_MSS, acked = 0;
++    uint64_t          per_mss = w * (XQC_CUBIC_TEST_BETA_SCALE + XQC_CUBIC_TEST_BETA)
++                                / (3 * (XQC_CUBIC_TEST_BETA_SCALE - XQC_CUBIC_TEST_BETA));
++
++    memset(&params, 0, sizeof(params));
++    memset(&po, 0, sizeof(po));
++    xqc_cubic_cb.xqc_cong_ctl_init(&cubic, NULL, params);
++    cubic.cwnd = w;
++    cubic.tcp_cwnd = w;
++    cubic.ssthresh = w;             /* congestion avoidance */
++    cubic.last_max_cwnd = 100 * w;  /* keep the cubic curve far below */
++
++    po.po_sent_time = xqc_monotonic_timestamp();
++    po.po_used_size = 100;
++    /* one window of ACKs: Reno would add a segment, CUBIC's estimate not yet */
++    while (acked < w) {
++        xqc_cubic_cb.xqc_cong_ctl_on_ack(&cubic, &po, po.po_sent_time + 1000);
++        acked += po.po_used_size;
++    }
++    CU_ASSERT_EQUAL(cubic.tcp_cwnd, w);
++    while (acked < per_mss) {
++        xqc_cubic_cb.xqc_cong_ctl_on_ack(&cubic, &po, po.po_sent_time + 1000);
++        acked += po.po_used_size;
++    }
++    CU_ASSERT_EQUAL(cubic.tcp_cwnd, w + XQC_CUBIC_TEST_MSS);
++    /* about 1.9 windows per segment */
++    CU_ASSERT_TRUE(per_mss > 18 * XQC_CUBIC_TEST_MSS && per_mss < 20 * XQC_CUBIC_TEST_MSS);
++}
+diff --git a/tests/unittest/xqc_cubic_test.h b/tests/unittest/xqc_cubic_test.h
+index 9efe578..c544265 100644
+--- a/tests/unittest/xqc_cubic_test.h
++++ b/tests/unittest/xqc_cubic_test.h
+@@ -12,5 +12,6 @@ void xqc_test_cubic_init_cwnd ();
+ void xqc_test_cubic_persistent_congestion_reset ();
+ void xqc_test_cubic_reordered_ack_in_recovery ();
+ void xqc_test_cubic_undo_spurious_reduction ();
++void xqc_test_cubic_tcp_friendly_alpha ();
+ 
+ #endif /* _XQC_CUBIC_TEST_H_INCLUDED_ */

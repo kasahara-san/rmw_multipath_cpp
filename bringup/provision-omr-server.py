@@ -321,6 +321,7 @@ AllowClientScheduler = true
 [Advanced]
 DscpPriority = true
 LaneCongestionControl = true
+StreamLingerScheduler = true
 UdpGso = false
 [Hybrid]
 Enabled = true

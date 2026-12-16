@@ -1,0 +1,57 @@
+diff --git a/src/congestion_control/xqc_cubic.c b/src/congestion_control/xqc_cubic.c
+index 9158587..0f1db2f 100644
+--- a/src/congestion_control/xqc_cubic.c
++++ b/src/congestion_control/xqc_cubic.c
+@@ -17,7 +17,11 @@
+ #define XQC_CUBIC_TIME_SCALE        10u
+ #define XQC_CUBIC_MAX_SSTHRESH      0xFFFFFFFF
+ 
+-#define XQC_CUBIC_MIN_WIN           (4 * XQC_CUBIC_MSS)
++/* RFC 9002 7.2 kMinimumWindow = 2 * max_datagram_size, as XQUIC's NewReno and
++ * Linux TCP CUBIC (2 segments).  4 kept twice the standing queue per flow at a
++ * bottleneck below one window per flow, so a QUIC bulk flow took more of a
++ * shared AQM's drops than a TCP flow of the same rate. */
++#define XQC_CUBIC_MIN_WIN           (2 * XQC_CUBIC_MSS)
+ #define XQC_CUBIC_MAX_MIN_WIN       (16 * XQC_CUBIC_MSS)
+ #define XQC_CUBIC_MAX_INIT_WIN      (100 * XQC_CUBIC_MSS)
+ /*
+diff --git a/tests/unittest/xqc_cubic_test.c b/tests/unittest/xqc_cubic_test.c
+index 31f16de..f2dc976 100644
+--- a/tests/unittest/xqc_cubic_test.c
++++ b/tests/unittest/xqc_cubic_test.c
+@@ -18,7 +18,7 @@
+  */
+ #define XQC_CUBIC_TEST_MSS              XQC_MSS
+ #define XQC_CUBIC_TEST_DEFAULT_INIT_WIN (10 * XQC_CUBIC_TEST_MSS)
+-#define XQC_CUBIC_TEST_MIN_WIN          (4 * XQC_CUBIC_TEST_MSS)
++#define XQC_CUBIC_TEST_MIN_WIN          (2 * XQC_CUBIC_TEST_MSS)  /* RFC 9002 kMinimumWindow */
+ #define XQC_CUBIC_TEST_MAX_INIT_WIN     (100 * XQC_CUBIC_TEST_MSS)
+ #define XQC_CUBIC_TEST_BETA             718
+ #define XQC_CUBIC_TEST_BETA_SCALE       1024
+@@ -99,7 +99,7 @@ xqc_test_cubic_loss_ssthresh_min_clamp()
+     uint64_t        expected_ssthresh;
+ 
+     xqc_cubic_cb.xqc_cong_ctl_init(&cubic, NULL, params);
+-    cubic.cwnd = 5 * XQC_CUBIC_TEST_MSS;
++    cubic.cwnd = 2 * XQC_CUBIC_TEST_MSS + XQC_CUBIC_TEST_MSS / 2;
+     expected_ssthresh = cubic.cwnd * XQC_CUBIC_TEST_BETA
+                         / XQC_CUBIC_TEST_BETA_SCALE;
+     xqc_cubic_cb.xqc_cong_ctl_on_lost(&cubic, 1);
+@@ -132,7 +132,7 @@ xqc_test_cubic_init_cwnd()
+     CU_ASSERT_EQUAL(cubic.last_max_cwnd, XQC_CUBIC_TEST_DEFAULT_INIT_WIN);
+ 
+     /*
+-     * Case 2: customize_on with a value inside the [4, 100] packet
++     * Case 2: customize_on with a value inside the [2, 100] packet
+      * range. The init_cwnd field is documented in packets and the
+      * CCA scales by MSS internally.
+      */
+@@ -151,7 +151,7 @@ xqc_test_cubic_init_cwnd()
+     CU_ASSERT_EQUAL(cubic.init_cwnd, XQC_CUBIC_TEST_DEFAULT_INIT_WIN);
+     CU_ASSERT_EQUAL(cubic.cwnd, XQC_CUBIC_TEST_DEFAULT_INIT_WIN);
+ 
+-    /* Case 4: customize_on below the 4-packet floor falls back. */
++    /* Case 4: customize_on below the 2-packet floor falls back. */
+     memset(&params, 0, sizeof(params));
+     params.customize_on = 1;
+     params.init_cwnd = 1;

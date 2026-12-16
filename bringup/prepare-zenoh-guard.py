@@ -4,7 +4,8 @@ import difflib,hashlib,json,os,pathlib,re,shutil,subprocess,sys
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 PINS={'zenoh-strict':('https://github.com/eclipse-zenoh/zenoh.git','1211779c3647f5a96713dade452c546a07823580'),'zenoh-c-strict':('https://github.com/eclipse-zenoh/zenoh-c.git','50303555c7afa636b12d3644c9f9a6e37537c6c3')}
 base=ROOT/'.deps/zenoh-guard';base.mkdir(parents=True,exist_ok=True)
-stamp=base/'prepare.sha256';signature=hashlib.sha256(pathlib.Path(__file__).read_bytes()+(ROOT/'bringup/zenoh-classes.py').read_bytes()).hexdigest()
+# The applied patch files are inputs too: editing one must regenerate the tree.
+stamp=base/'prepare.sha256';signature=hashlib.sha256(pathlib.Path(__file__).read_bytes()+(ROOT/'bringup/zenoh-classes.py').read_bytes()+b''.join((ROOT/'patches'/name).read_bytes() for name in ('zenoh-unresponsive-transport.patch','zenoh-unixsock-client-name.patch','zenoh-replace-stale-transport.patch'))).hexdigest()
 if stamp.exists() and stamp.read_text()==signature:
  for name,(_,pin) in PINS.items():
   path=ROOT/'.deps'/name

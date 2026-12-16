@@ -1,0 +1,200 @@
+diff --git a/include/libmqvpn.h b/include/libmqvpn.h
+index a41742e9..65a90530 100644
+--- a/include/libmqvpn.h
++++ b/include/libmqvpn.h
+@@ -816,6 +816,9 @@ MQVPN_API int mqvpn_config_set_udp_gso(mqvpn_config_t *cfg, int enabled);
+ MQVPN_API int mqvpn_config_set_dscp_priority(mqvpn_config_t *cfg, int enabled);
+ /* rmw_multipath: a congestion window per classified stream and path. */
+ MQVPN_API int mqvpn_config_set_lane_cc(mqvpn_config_t *cfg, int enabled);
++/* rmw_multipath: classified streams take the path whose queue of the stream
++ * drains first (rule of the Linux MPTCP default scheduler), not MinRTT. */
++MQVPN_API int mqvpn_config_set_stream_linger(mqvpn_config_t *cfg, int enabled);
+ /* rmw_multipath: -1 = class DSCP on the outer packets (default); 0..63 = this
+  * DSCP on every classified outer packet (transport-only class order). */
+ MQVPN_API int mqvpn_config_set_outer_dscp(mqvpn_config_t *cfg, int dscp);
+diff --git a/src/config.c b/src/config.c
+index 4c31a5f6..3f558d6d 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -644,6 +644,7 @@ static const cfg_key_desc_t cfg_keys[] = {
+     CFG_BOOL(SEC_ADVANCED, "UdpGso", "udp_gso", udp_gso),
+     CFG_BOOL(SEC_ADVANCED, "DscpPriority", "dscp_priority", dscp_priority),
+     CFG_BOOL(SEC_ADVANCED, "LaneCongestionControl", "lane_congestion_control", lane_cc),
++    CFG_BOOL(SEC_ADVANCED, "StreamLingerScheduler", "stream_linger_scheduler", stream_linger),
+     CFG_INT(SEC_ADVANCED, "OuterDscp", "outer_dscp", outer_dscp, cfgk_int_outer_dscp),
+     CFG_STR(SEC_ADVANCED, "PathEndpointsFile", "path_endpoints_file", path_endpoints_file),
+     CFG_BOOL(SEC_ADVANCED, "UdpGro", "udp_gro", udp_gro),
+diff --git a/src/config.h b/src/config.h
+index 9b45a418..a072eb2d 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -111,6 +111,10 @@ typedef struct mqvpn_file_config_s {
+     /* rmw_multipath LaneCongestionControl: a congestion window per classified
+      * stream and path (xquic lane_cc_on); needs DscpPriority */
+     int lane_cc;
++    /* rmw_multipath StreamLingerScheduler: classified streams take the path
++     * whose queue of the stream drains first (Linux MPTCP default
++     * scheduler rule) instead of MinRTT (xquic stream_sched_linger) */
++    int stream_linger;
+     /* rmw_multipath OuterDscp: -1 (default) marks each classified packet with
+      * its class's DSCP; 0..63 marks every classified packet with this one, so
+      * only the transport orders the classes (unclassified packets keep CS6) */
+diff --git a/src/main.c b/src/main.c
+index 8c39dc5c..70e8e6b9 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -611,6 +611,7 @@ main(int argc, char *argv[])
+             .udp_gso = file_cfg.udp_gso,
+             .dscp_priority = file_cfg.dscp_priority,
+             .lane_cc = file_cfg.lane_cc,
++            .stream_linger = file_cfg.stream_linger,
+             .outer_dscp = file_cfg.outer_dscp,
+             .path_endpoints_file = file_cfg.path_endpoints_file,
+             /* [Advanced] UdpGro; default 1. Applies to client and server. */
+@@ -685,6 +686,7 @@ main(int argc, char *argv[])
+             .udp_gso = file_cfg.udp_gso,
+             .dscp_priority = file_cfg.dscp_priority,
+             .lane_cc = file_cfg.lane_cc,
++            .stream_linger = file_cfg.stream_linger,
+             .outer_dscp = file_cfg.outer_dscp,
+             /* [Advanced] UdpGro; default 1. Applies to client and server. */
+             .udp_gro = file_cfg.udp_gro,
+diff --git a/src/mqvpn_client.c b/src/mqvpn_client.c
+index e8f6c122..efe2c51a 100644
+--- a/src/mqvpn_client.c
++++ b/src/mqvpn_client.c
+@@ -2988,6 +2988,7 @@ cli_start_connection(mqvpn_client_t *c)
+         .defer_send_flush = (c->tx_batch != 0),
+         .dscp_priority = c->config.dscp_priority != 0,
+         .lane_cc = c->config.lane_cc != 0,
++        .stream_linger = c->config.stream_linger != 0,
+     };
+     mqvpn_build_conn_settings(&cs_input, &cs);
+ 
+diff --git a/src/mqvpn_config.c b/src/mqvpn_config.c
+index fd68b2ff..b44473ad 100644
+--- a/src/mqvpn_config.c
++++ b/src/mqvpn_config.c
+@@ -803,6 +803,14 @@ mqvpn_config_set_lane_cc(mqvpn_config_t *cfg, int enabled)
+     return MQVPN_OK;
+ }
+ 
++int
++mqvpn_config_set_stream_linger(mqvpn_config_t *cfg, int enabled)
++{
++    if (!cfg) return MQVPN_ERR_INVALID_ARG;
++    cfg->stream_linger = enabled ? 1 : 0;
++    return MQVPN_OK;
++}
++
+ int
+ mqvpn_config_set_outer_dscp(mqvpn_config_t *cfg, int dscp)
+ {
+diff --git a/src/mqvpn_conn_settings.c b/src/mqvpn_conn_settings.c
+index f9d0150b..52451001 100644
+--- a/src/mqvpn_conn_settings.c
++++ b/src/mqvpn_conn_settings.c
+@@ -188,6 +188,7 @@ mqvpn_build_conn_settings(const mqvpn_conn_settings_input_t *in, xqc_conn_settin
+      * would have as a TCP connection of its own; see xqc_send_ctl.c.  Only
+      * classified streams form lanes, so this needs DscpPriority. */
+     out->lane_cc_on = (in->dscp_priority && in->lane_cc) ? 1 : 0;
++    out->stream_sched_linger = (in->dscp_priority && in->stream_linger) ? 1 : 0;
+ 
+     /* Caller-gated, never derived here: see the field comment in
+      * mqvpn_conn_settings.h for why this must equal the batched-send
+diff --git a/src/mqvpn_conn_settings.h b/src/mqvpn_conn_settings.h
+index b68c5cc7..781f92bc 100644
+--- a/src/mqvpn_conn_settings.h
++++ b/src/mqvpn_conn_settings.h
+@@ -66,6 +66,8 @@ typedef struct {
+     bool dscp_priority;
+     /* LaneCongestionControl: a window per classified stream and path. */
+     bool lane_cc;
++    /* StreamLingerScheduler: earliest-drain path choice for classified streams. */
++    bool stream_linger;
+ } mqvpn_conn_settings_input_t;
+ 
+ /* Populates *out with mqvpn-canonical xquic conn settings. Always begins
+diff --git a/src/mqvpn_internal.h b/src/mqvpn_internal.h
+index 0e1a14ff..d1f54b37 100644
+--- a/src/mqvpn_internal.h
++++ b/src/mqvpn_internal.h
+@@ -191,6 +191,10 @@ struct mqvpn_config_s {
+     /* rmw_multipath LaneCongestionControl: a congestion window per classified
+      * stream and path (xquic lane_cc_on); needs DscpPriority */
+     int lane_cc;
++    /* rmw_multipath StreamLingerScheduler: classified streams take the path
++     * whose queue of the stream drains first (Linux MPTCP default
++     * scheduler rule) instead of MinRTT (xquic stream_sched_linger) */
++    int stream_linger;
+     /* rmw_multipath OuterDscp: -1 (default) marks each classified packet with
+      * its class's DSCP; 0..63 marks every classified packet with this one, so
+      * only the transport orders the classes (unclassified packets keep CS6) */
+diff --git a/src/mqvpn_server.c b/src/mqvpn_server.c
+index 1d7ca8fb..c14793a0 100644
+--- a/src/mqvpn_server.c
++++ b/src/mqvpn_server.c
+@@ -2312,6 +2312,7 @@ mqvpn_server_new(const mqvpn_config_t *cfg, const mqvpn_server_callbacks_t *cbs,
+         .defer_send_flush = (s->tx_batch != 0),
+         .dscp_priority = cfg->dscp_priority != 0,
+         .lane_cc = cfg->lane_cc != 0,
++        .stream_linger = cfg->stream_linger != 0,
+     };
+     mqvpn_build_conn_settings(&cs_input, &conn_settings);
+     xqc_server_set_conn_settings(s->engine, &conn_settings);
+diff --git a/src/platform/linux/platform_linux.c b/src/platform/linux/platform_linux.c
+index 823364ce..3bd1dc01 100644
+--- a/src/platform/linux/platform_linux.c
++++ b/src/platform/linux/platform_linux.c
+@@ -554,8 +554,9 @@ linux_platform_run_client(const mqvpn_client_cfg_t *cfg)
+         return -1;
+     }
+     if (mqvpn_config_set_lane_cc(lib_cfg, cfg->lane_cc) != MQVPN_OK
++        || mqvpn_config_set_stream_linger(lib_cfg, cfg->stream_linger) != MQVPN_OK
+         || mqvpn_config_set_outer_dscp(lib_cfg, cfg->outer_dscp) != MQVPN_OK) {
+-        LOG_ERR("invalid LaneCongestionControl or OuterDscp");
++        LOG_ERR("invalid LaneCongestionControl, StreamLingerScheduler or OuterDscp");
+         mqvpn_config_free(lib_cfg);
+         return -1;
+     }
+@@ -1248,8 +1249,9 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
+         return -1;
+     }
+     if (mqvpn_config_set_lane_cc(lib_cfg, cfg->lane_cc) != MQVPN_OK
++        || mqvpn_config_set_stream_linger(lib_cfg, cfg->stream_linger) != MQVPN_OK
+         || mqvpn_config_set_outer_dscp(lib_cfg, cfg->outer_dscp) != MQVPN_OK) {
+-        LOG_ERR("invalid LaneCongestionControl or OuterDscp");
++        LOG_ERR("invalid LaneCongestionControl, StreamLingerScheduler or OuterDscp");
+         mqvpn_config_free(lib_cfg);
+         return -1;
+     }
+diff --git a/src/vpn_client.h b/src/vpn_client.h
+index 7e02794f..b7b0603c 100644
+--- a/src/vpn_client.h
++++ b/src/vpn_client.h
+@@ -52,6 +52,10 @@ typedef struct mqvpn_client_cfg_s {
+     /* rmw_multipath LaneCongestionControl: a congestion window per classified
+      * stream and path (xquic lane_cc_on); needs DscpPriority */
+     int lane_cc;
++    /* rmw_multipath StreamLingerScheduler: classified streams take the path
++     * whose queue of the stream drains first (Linux MPTCP default
++     * scheduler rule) instead of MinRTT (xquic stream_sched_linger) */
++    int stream_linger;
+     /* rmw_multipath OuterDscp: -1 (default) marks each classified packet with
+      * its class's DSCP; 0..63 marks every classified packet with this one, so
+      * only the transport orders the classes (unclassified packets keep CS6) */
+diff --git a/src/vpn_server.h b/src/vpn_server.h
+index ca93b482..f0068a27 100644
+--- a/src/vpn_server.h
++++ b/src/vpn_server.h
+@@ -49,6 +49,10 @@ typedef struct mqvpn_server_cfg_s {
+     /* rmw_multipath LaneCongestionControl: a congestion window per classified
+      * stream and path (xquic lane_cc_on); needs DscpPriority */
+     int lane_cc;
++    /* rmw_multipath StreamLingerScheduler: classified streams take the path
++     * whose queue of the stream drains first (Linux MPTCP default
++     * scheduler rule) instead of MinRTT (xquic stream_sched_linger) */
++    int stream_linger;
+     /* rmw_multipath OuterDscp: -1 (default) marks each classified packet with
+      * its class's DSCP; 0..63 marks every classified packet with this one, so
+      * only the transport orders the classes (unclassified packets keep CS6) */

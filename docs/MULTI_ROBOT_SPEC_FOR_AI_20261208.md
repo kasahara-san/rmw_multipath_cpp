@@ -38,7 +38,7 @@
 
 - 目的: 管制室のPC 1台に、建設機械ごとに搭載したPCを複数台つなぐ。回線は Rajant、Wi-Fi、LTE、5G などを想定する。
 - 今回の実装で扱うのは、**共有ネットワーク型**（管制PCと各建設機械が同じL2ネットワークでつながる形）。利用者がこの方式でよいと判断した。
-- 利用者の指摘: 「どの建設機械に向けた通信かによって、どの回線を使うかの計算が変わる」。この指摘への答えが、設計の中心（2章）になっている。
+- 利用者の指摘: 「どの建設機械に向けた通信かによって、どの回線をつかあああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああう
 - LTE・5Gは、キャリアのNATを越えるルーティングの経路で、L2の共有ネットワークではない。今回の実装には含まれない【既知の制限】（8章）。
 
 ---
@@ -101,40 +101,6 @@
 ---
 
 ## 4. ファイルごとの変更
-
-### 4.0 2026-12-09 の更新：`sudo ./multipath omr` に一本化
-
-4.1 以降の `--peer-id`、`--peer-bootstrap`、`--apply-changes` は廃止した。いまの入口は次の2つで、どちらも引数を取らない。
-
-- `sudo ./multipath omr`（`bringup/provision-omr-server.py`、管制PCで実行）
-  - 4段階: (1) MQVPNランタイムのビルドとShadowsocksの取得、(2) 秘密情報の生成（`ensure_credentials()`: CA、サーバ証明書、PSK、Shadowsocksのパスワード）、(3) コンテナ・MQVPNサーバ・peer-networkの導入、(4) 管制PCの `enroll`。
-  - 建設機械の PeerID は管制PCのCAで発行した証明書から決まる（`robot_identities()`）。指定は不要。
-  - bootstrap は `node.json5` の `peers[].addresses` のうち、管制PCのデータ用NICのサブネットに入るものから作る（`bootstrap_entries()`）。
-  - 建設機械ごとに決定的なtar（`bundle()`: bundle.json、PKI、credentials、MQVPNランタイム）を作り、`peers[].ssh` を使ってSSHで `~/.cache/rmw_multipath/omr-bundle.tar` に送り、`sudo ./multipath omr-router` を実行する（`deliver()`。ControlMasterでパスワードは1回）。SSHできない建設機械は `~/rmw-multipath-bundles/<id>.tar` に残す。
-  - 変更は常に適用する（`--apply-changes` 相当が既定）。インストール済みの設定と違うときは退避してから入れ直す。リポジトリが更新されたとき（`provision.code_digest()` とスタンプの比較）も入れ直す。
-- `sudo ./multipath omr-router`（`bringup/provision-omr-router.py`、建設機械で実行。普段は管制PCが呼ぶ）
-  - 6段階: アドレス、公式OMRイメージのVM（初回起動用のuci-defaultsを焼き込む）、NICの接続、peer-network、VM内のMQVPNクライアントとMPTCPプロキシ、委任設定と `enroll`。
-- 共通部品は `control/multipath/provision.py`。`ensure_build()` は `install/` がソースより古いとき、呼び出したユーザとして作り直す（Routerは `install/` のPythonパッケージを使うため）。
-- `application_address` を書かない `node.json5`（`setup` と `pair` が作る既定）では、管制PCは 10.249.0.1、建設機械は 10.200.0.1 を使う（`config.SERVER_APPLICATION_ADDRESS` / `ROUTER_APPLICATION_ADDRESS`。`router.py` と両方の構築スクリプトが同じ値を使う）。
-- 公式OMRイメージは `rp_filter=2`。トンネルから届く 10.249.0.1 の応答に戻りの経路がなく捨てられるため、`bringup/omr-application-routing` は同じ優先度に `to <宛先> iif <入力NIC> lookup <表>` の規則も置く（転送パケットの逆引きは出力側NICを iif として行われる）。
-- `install-backend-instance.sh` は、動いているバックエンドが古いコードのままにならないよう、コードとプロファイルのスタンプが変わったら再起動する。
-- 実機検証（2026-12-09、管制PC＋建設機械2台、有線L2スイッチ3台、各経路 4 Mbit/s）: クリーンな状態から `sudo ./multipath omr` で2台とも `ready`。mpquic・mptcp とも、2台それぞれで pose・joint_states・サービス・アクションが100%届いた（image_raw は帯域制限のため 66〜77%）。
-- 複数台では、建設機械の Router はVM内のMPTCPの設定を管制PCの共有値に合わせる（`ClientProtocols.validate()`。公式イメージの既定は `bbr` で、そのままだと管制PCに拒否される）。
-
-#### 4.0.1 要件の自動確認・回線の自動追従・`node.json5` の自動反映（2026-12-09）
-
-- 要件: `multipath setup` / `pair add` は足りないUbuntuパッケージを `sudo apt-get install` で入れ（`provision.PACKAGES`、失敗時は `apt-get update` して再試行）、ROS 2 Humble が無ければ `ERROR`。`omr` / `omr-router` は root で同じ確認をする（`p.ensure_packages(role)`）。`install/` がソースより古ければ呼び出したユーザで作り直す（`p.ensure_build()`、`install/.built` スタンプ）。`setup` は端末で `--role` 無しなら管制PCかを尋ねる。
-- `omr.interfaces: "auto"`（`init` の既定）: `p.data_interfaces()` が、管理用NIC・携帯回線モデム（`DEVTYPE=wwan` または `IFF_NOARP`）を除く物理Ethernet系NICを選ぶ（建設機械は有線のみ）。サービスへは include `*` を渡すので、後から挿したNICも加わる。`p.ensure_data_nics()` と addressing の `data_never_default` が NetworkManager の接続に `ipv4.never-default` を設定する（IPv6は設定がある場合のみ）。
-- 建設機械VM: `omr_links.sync_vpn_paths()` が carrier のある `eth[1-9]` を `multipath_mqvpn.multipath.path` に加えてMQVPNクライアントを再起動する（増えたときだけ）。autoip フックの `cleanup_stale_generations()` がNIC抜き差しで残った古い 169.254/16 の規則と表を消す（残るとMQVPNの経路ゲートが通らず回線が戻らない）。
-- 自動反映: `omr` / `omr-router` の最後に `p.install_config_watch()` が `rmw-multipath-apply.path`（`PathChanged=<repo>/config/node.json5`）と `.service`（oneshot、`SUDO_UID` 等で元のユーザを渡す）を入れる。`bringup/apply-config.py` が書き込みの落ち着くのを待ち、管制PCは `provision-omr-server.py --local`（ロボットへは接続しない）、建設機械は `provision-omr-router.py` を実行する。
-  - 結果は `/var/lib/rmw-multipath-apply/status.json`（`applied` / `invalid` / `failed` / `blocked` / `applying`）で、`./multipath status` の `config_apply` に出る（保存後まだ反映していなければ `pending`）。
-  - リポジトリのコード（`p.code_digest()`）が最後の sudo 実行時と違えば `blocked`。ユーザが書けるコードを root が勝手に実行しないため。
-  - 管制PCは配布したバンドルのSHA-256を `/var/lib/multipath-peer-network/delivered-bundles.json` に記録し、`--local` で違うロボット（新しいロボット）を `notes` に挙げる。
-  - 手動実行と自動反映は `/run/rmw-multipath-apply.lock` で直列化する。
-- `unlisted: allow` のACL・QoSに `<domain>/**/@adv/**` を追加した。Zenohの `**` は `@` で始まるチャンクに一致しないため、ルール無しの既定設定では Transient Local の履歴問い合わせが遮断されていた。
-- `./multipath verify` は `tests/verify_robots.py`（`node.json5` の `peers[].ssh` から全ロボットを順に、Topic・Transient Local・Service・Action）。従来の負荷・DSCP検証は `tests/omr_two_pc_verify.py`（開発用）。
-- 実機確認（2026-12-09、3台）: PC1で `enp0s31f6` が eth4 として自動追加。PC2でUSB-NICを抜き差しして3回線に復帰。`node.json5` の保存で3台とも `applied`、壊れた保存は `invalid`、コード変更後は `blocked`、未配布ロボットは `notes` に出た。`verify` は2台ともPASS。
-
 
 ### 4.1 `bringup/provision-omr-server.py`（`sudo ./multipath omr-server` の本体）
 
@@ -249,8 +215,13 @@ peer-network の設定（`/etc/multipath/peer-network.json`）の、複数台で
 1. 管制PCの役割を固定する: `./multipath setup --role server`。複数台とペアリングすると、役割がPC名の順で自動に決まると困るため。
 2. 管制PCで、建設機械ごとに `./multipath pair add <コード>` を実行する。`node.json5` の `peers` に台数分が並ぶ。各建設機械では、管制PCのコードを `pair add` する（建設機械の `peers` は管制PCの1件だけ。`control/multipath/onboarding.py` が router 役で2件目を拒否する）。
 3. `communication` は全台に共通の内容にし、建設機械ごとの方向は `rules` の `from` / `to` で書き分ける。
-4. 管制PCで `sudo ./multipath omr`。各建設機械もSSH経由で構築される。
-- 建設機械を追加・削除したら、`peers` を直して `sudo ./multipath omr` を再実行する。
+4. 管制PCで:
+   ```
+   sudo ./multipath omr-server --peer-id robot-a=<PeerID> --peer-id robot-b=<PeerID> --apply-changes
+   sudo ./multipath enroll
+   ```
+5. 各建設機械では、1台のときと同じ手順で登録する（`sudo ./multipath enroll` と、`bringup/` の OMR Router 構築手順）。
+- 建設機械を追加・削除したら、`peers` を直し、4. を `--apply-changes` 付きで再実行してから `enroll` する。
 - 1台構成から複数台構成に移ると、1台用の MQVPN サーバは止まり、建設機械ごとのサーバに置き換わる。その建設機械のトンネルは一度張り直される。
 
 ---

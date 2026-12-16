@@ -41,7 +41,7 @@ def main():
                 clone_cache(cache/name,destination/name,header.split()[2].decode())
     stamp=source/'.multipath-source.json'
     patches={n:hashlib.sha256((ROOT/'patches'/n).read_bytes()).hexdigest()
-             for n in ('mqvpn-omr-qos-paths.patch','mqvpn-linux-reconnect-recovery.patch','mqvpn-linux-dynamic-admission.patch','mqvpn-stream-unsent-bound.patch','mqvpn-lane-cc.patch','mqvpn-tcp-lane-window.patch','xquic-omr-qos.patch','xquic-lane-cc.patch','xquic-class-loss-state.patch')}
+             for n in ('mqvpn-omr-qos-paths.patch','mqvpn-linux-reconnect-recovery.patch','mqvpn-linux-dynamic-admission.patch','mqvpn-stream-unsent-bound.patch','mqvpn-lane-cc.patch','mqvpn-tcp-lane-window.patch','mqvpn-stream-linger-sched.patch','mqvpn-transport-class-dscp.patch','mqvpn-relay-budget-test-warmup.patch','xquic-omr-qos.patch','xquic-lane-cc.patch','xquic-class-loss-state.patch','xquic-stream-linger-sched.patch','xquic-lane-undo-scope.patch','xquic-rfc9002-min-window.patch','xquic-cubic-tcp-friendly-alpha.patch','xquic-stream-unsent-window.patch')}
     expected=dict(base=PIN,xquic=XQUIC,boringssl=BORINGSSL,patches=patches)
     if source.exists():
         if not stamp.exists() or json.loads(stamp.read_text())!=expected:
@@ -68,12 +68,28 @@ def main():
         run(['git','apply',ROOT/'patches/mqvpn-lane-cc.patch'],source)
         run(['git','apply','--check',ROOT/'patches/mqvpn-tcp-lane-window.patch'],source)
         run(['git','apply',ROOT/'patches/mqvpn-tcp-lane-window.patch'],source)
+        run(['git','apply','--check',ROOT/'patches/mqvpn-stream-linger-sched.patch'],source)
+        run(['git','apply',ROOT/'patches/mqvpn-stream-linger-sched.patch'],source)
+        run(['git','apply','--check',ROOT/'patches/mqvpn-transport-class-dscp.patch'],source)
+        run(['git','apply',ROOT/'patches/mqvpn-transport-class-dscp.patch'],source)
+        run(['git','apply','--check',ROOT/'patches/mqvpn-relay-budget-test-warmup.patch'],source)
+        run(['git','apply',ROOT/'patches/mqvpn-relay-budget-test-warmup.patch'],source)
         run(['git','apply','--check',ROOT/'patches/xquic-omr-qos.patch'],xqc)
         run(['git','apply',ROOT/'patches/xquic-omr-qos.patch'],xqc)
         run(['git','apply','--check',ROOT/'patches/xquic-lane-cc.patch'],xqc)
         run(['git','apply',ROOT/'patches/xquic-lane-cc.patch'],xqc)
         run(['git','apply','--check',ROOT/'patches/xquic-class-loss-state.patch'],xqc)
         run(['git','apply',ROOT/'patches/xquic-class-loss-state.patch'],xqc)
+        run(['git','apply','--check',ROOT/'patches/xquic-stream-linger-sched.patch'],xqc)
+        run(['git','apply',ROOT/'patches/xquic-stream-linger-sched.patch'],xqc)
+        run(['git','apply','--check',ROOT/'patches/xquic-lane-undo-scope.patch'],xqc)
+        run(['git','apply',ROOT/'patches/xquic-lane-undo-scope.patch'],xqc)
+        run(['git','apply','--check',ROOT/'patches/xquic-rfc9002-min-window.patch'],xqc)
+        run(['git','apply',ROOT/'patches/xquic-rfc9002-min-window.patch'],xqc)
+        run(['git','apply','--check',ROOT/'patches/xquic-cubic-tcp-friendly-alpha.patch'],xqc)
+        run(['git','apply',ROOT/'patches/xquic-cubic-tcp-friendly-alpha.patch'],xqc)
+        run(['git','apply','--check',ROOT/'patches/xquic-stream-unsent-window.patch'],xqc)
+        run(['git','apply',ROOT/'patches/xquic-stream-unsent-window.patch'],xqc)
         stamp.write_text(json.dumps(expected,indent=2)+'\n')
     xqc=source/'third_party/xquic';ssl=xqc/'third_party/boringssl'
     run(['cmake','-S',ssl,'-B',ssl/'build','-DCMAKE_BUILD_TYPE=Debug',
