@@ -1,5 +1,12 @@
 # Documentation index
 
+## Using it
+
+| Document | Description |
+|---|---|
+| [`GUIDE.md`](GUIDE.md) | Architecture, setup in detail, wiring, several robots, commands, operations ([Japanese](GUIDE.ja.md)) |
+| [`CONFIGURATION.md`](CONFIGURATION.md) | Every key of `config/node.json5` ([Japanese](CONFIGURATION.ja.md)) |
+
 ## Current specification
 
 | Document | Description |
