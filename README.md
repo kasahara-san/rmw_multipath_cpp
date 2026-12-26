@@ -2,31 +2,48 @@
 
 **English** | [日本語](README.ja.md)
 
-<img src="docs/hero.svg" width="960" alt="ROS 2 traffic between a robot and a control PC over three links. One link drops, the other two carry on, and it rejoins.">
+<p align="center"><img src="docs/hero.svg" width="960" alt="A robot and a control PC exchange ROS 2 traffic over wired, Wi-Fi and mesh links at the same time."></p>
+
+Your ROS 2 nodes, unchanged, over several links.
+
+<p align="center"><img src="docs/priority.svg" width="960" alt="ROS 2 traffic is sorted by topic at L7, given its own port at L4 and a DSCP mark at L3. Commands pass while logs wait, and a topic that is not allowed stops at L7."></p>
+
+<p align="center"><img src="docs/failover.svg" width="960" alt="Wi-Fi is cut, traffic continues over the wired and mesh links, and Wi-Fi rejoins. 99.7% was delivered in a test with a 12 second cut."></p>
 
 </div>
 
-An RMW for ROS 2 Humble that connects robots to a control PC over several links at once, such as wired, Wi-Fi and mesh radio. Your nodes run unchanged.
+<details>
+<summary><b>How it differs from other RMWs</b></summary>
+<br>
 
-- **Survives link loss.** Traffic moves to the remaining links, and a restored link rejoins on its own.
-- **Keeps commands moving.** Commands, state and logs travel in separate flows, each with its own priority.
-- **Sends only what you allow.** List the topics, services and actions that may leave the PC. The rest stays local.
+<img src="docs/compare.svg" width="960" alt="Top: rmw_zenoh with default settings sends everything over one link and stops while it is cut. Bottom: rmw_multipath_cpp stops a topic that is not allowed at the sender and keeps the rest flowing over other links.">
 
-It builds on [rmw_zenoh](https://github.com/ros2/rmw_zenoh), and uses MPTCP and MPQUIC through [OpenMPTCProuter](https://www.openmptcprouter.com/) (OMR).
+| | rmw_zenoh (default settings) | rmw_multipath_cpp |
+|---|---|---|
+| Links to one peer | One | Several at once |
+| Priority | Same for all traffic | Per topic, service and action |
+| What leaves the PC | Everything | Only what your rules allow |
 
-## Setup
+rmw_zenoh can also do access control and priorities if you add them to its [configuration file](https://github.com/ros2/rmw_zenoh/blob/rolling/rmw_zenoh_cpp/config/DEFAULT_RMW_ZENOH_ROUTER_CONFIG.json5). Among the DDS-based RMWs, Fast DDS uses [all network interfaces](https://fast-dds.docs.eprosima.com/en/latest/fastdds/transport/interfaces.html) by default, and Cyclone DDS has an option to send [the same data over several](https://cyclonedds.io/docs/cyclonedds/latest/config/config_file_reference.html). This RMW uses MPTCP and MPQUIC to schedule traffic across the links.
 
-You need one **control PC** (operator side) and one or more **robot PCs**, up to 32. Every PC needs:
+</details>
+
+## Get started
+
+<p align="center"><img src="docs/roles.svg" width="960" alt="The control PC is the computer an operator uses at a desk. A robot PC is the computer on board each robot. One control PC connects to 1 to 32 robot PCs."></p>
+
+<details>
+<summary><b>What you need</b></summary>
+<br>
 
 - Ubuntu 22.04 with [ROS 2 Humble](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html), and about 6 GB of free disk space
 - One network interface for SSH and internet access
-- One more interface per data link (robot PCs: wired or USB-Ethernet only)
+- One more interface per data link (robot PCs: wired or USB-Ethernet only, so connect Wi-Fi and mesh through a radio with a wired port)
+- SSH access from the control PC to each robot PC, as a user who can run `sudo` there
 
-The control PC must be able to SSH into each robot PC, as a user who can run `sudo` there.
+</details>
 
----
-
-**1.** On **every PC**, download and build
+**1.** Every PC: install (when asked if this is the control PC, answer `y` only there)
 
 ```sh
 sudo apt install -y git
@@ -35,38 +52,25 @@ cd rmw_multipath_cpp
 ./multipath setup
 ```
 
-When asked if this is the control PC, answer `y` on the control PC only. Setup ends by printing this PC's pairing code.
-
-**2.** Pair the PCs by exchanging codes
+**2.** Every PC: setup ends by printing a code. Add each robot's code on the control PC, and the control PC's code on each robot
 
 ```sh
 ./multipath pair add <CODE>
 ```
 
-On the control PC, run this once for each robot's code. On each robot PC, run it with the control PC's code.
-
-**3.** On the **control PC**, build the multipath network
+**3.** Control PC: build the network, robots included, and check it (about 15 minutes the first time)
 
 ```sh
 sudo ./multipath omr
-```
-
-This sets up the control PC, then every robot over SSH. The first run takes about 15 minutes. It is done when every robot reports `"ready": true`.
-
-**4.** On the **control PC**, check the connection
-
-```sh
 ./multipath verify
 ```
 
-**5.** Open a new terminal on each PC and use ROS 2 as usual
+**4.** Open a new terminal and use ROS 2 as usual
 
 ```sh
 ros2 run demo_nodes_cpp talker    # robot PC
 ros2 topic echo /chatter          # control PC
 ```
-
----
 
 <details>
 <summary><b>If something fails</b></summary>
@@ -85,9 +89,11 @@ Start with `./multipath status`, which shows the Router, the links and whether y
 
 </details>
 
-## Choose what crosses the network
+<details>
+<summary><b>Set priorities and choose what is sent</b></summary>
+<br>
 
-Out of the box, all ROS 2 traffic crosses with the same priority. To control it, add a `communication` section to `config/node.json5`, identical on every PC:
+At first, all traffic crosses with the same priority. To change that, add the same `communication` section to `config/node.json5` on every PC.
 
 ```json5
 communication: {
@@ -106,30 +112,31 @@ communication: {
 
 `from` and `to` are the `node.id` of each PC, which is its hostname by default. Once you add a rule, anything not listed stays on its own PC.
 
-Saving the file applies it within seconds. Check it first with `./multipath validate`. Ready-made samples are in [examples](examples/README.md).
+Saving the file applies it within seconds. Check it first with `./multipath validate`. Samples are in [examples](examples/README.md).
 
-## How it works
+</details>
 
-```mermaid
-flowchart LR
-  A["ROS 2 nodes"] <--> B["Zenoh Router<br/>what to send, at what priority"]
-  B <--> C["OMR<br/>which link carries it"]
-  C <--> L1["Link 1"] & L2["Link 2"] & L3["Link 3"]
-  L1 & L2 & L3 <--> D["OMR"]
-  D <--> E["Zenoh Router"]
-  E <--> F["ROS 2 nodes"]
-```
+<details>
+<summary><b>About the numbers and priorities shown</b></summary>
+<br>
 
-ROS 2 nodes and the Zenoh Router run without root. Only OMR, isolated in a VM on the robot and a container on the control PC, and its management services run as root.
+- **99.7%** is the share of messages received in a hardware test that cut one of three links, a Wi-Fi link, for 12 seconds under 20 Mbps of ROS 2 traffic. It was 99.7% with MPQUIC and 99.8% with MPTCP, one run each, over two Wi-Fi links and a mesh radio ([test record](docs/PERFORMANCE_EVALUATION_20261207.txt)).
+- Priorities decide the order of sending. They do not guarantee delivery or a maximum delay ([limitations](docs/LIMITATIONS.txt)).
+- The links, ports and DSCP values are examples. Ports and DSCP are set automatically from your classes and priorities.
 
-## Documentation
+</details>
 
-| | |
-|---|---|
-| [Guide](docs/GUIDE.md) | Architecture, wiring, several robots, all commands, operations |
-| [Configuration](docs/CONFIGURATION.md) | Every key of `config/node.json5` |
-| [Limitations](docs/LIMITATIONS.txt) | Constraints and unverified behavior |
-| [All documents](docs/README.md) | Specifications and validation records |
+<details>
+<summary><b>Learn more</b></summary>
+<br>
+
+- [Guide](docs/GUIDE.md): architecture, wiring, several robots, all commands, operations
+- [Configuration](docs/CONFIGURATION.md): every key of `config/node.json5`
+- [All documents](docs/README.md): specifications and validation records
+
+Built on [rmw_zenoh](https://github.com/ros2/rmw_zenoh), with MPTCP and MPQUIC through [OpenMPTCProuter](https://www.openmptcprouter.com/) (OMR).
+
+</details>
 
 ## License
 
