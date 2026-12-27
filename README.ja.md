@@ -200,6 +200,6 @@ communication: {
 
 ## ライセンス
 
-[Apache License 2.0](LICENSE)。ただし`bringup/omr-multipath-mqvpn`のみGPL-2.0-onlyです。無保証です。
+[Apache License 2.0](LICENSE)。ただし`bringup/omr-multipath-mqvpn`のみ[GPL-2.0-only](LICENSES/GPL-2.0-only.txt)です。無保証です。
 
 OpenMPTCProuter・Zenoh・MQVPNは、セットアップ時にそれぞれのライセンスのもとで取得されます。構築済みのOMRイメージを再配布する場合は、OpenMPTCProuterのGPLに基づく義務を負います。詳しくは[NOTICE](NOTICE)と[依存関係](docs/DEPENDENCIES.txt)をご覧ください。

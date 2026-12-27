@@ -4,7 +4,8 @@ Copyright 2026 the rmw_multipath_cpp authors
 Source files in this repository are licensed under Apache-2.0 (LICENSE),
 except files that carry another SPDX-License-Identifier:
 
-- bringup/omr-multipath-mqvpn: GPL-2.0-only.  It runs inside the
+- bringup/omr-multipath-mqvpn: GPL-2.0-only (full text:
+  LICENSES/GPL-2.0-only.txt).  It runs inside the
   OpenMPTCProuter (OMR) appliance and extends OMR's /etc/init.d/mqvpn
   (Copyright (C) Ycarus (Yannick Chabanois) for OpenMPTCProuter, GPL-2.0) by
   sourcing it at run time.  It is a separate program: no other file of this

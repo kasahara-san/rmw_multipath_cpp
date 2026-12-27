@@ -200,6 +200,6 @@ Built on [rmw_zenoh](https://github.com/ros2/rmw_zenoh), with MPTCP and MPQUIC t
 
 ## License
 
-[Apache License 2.0](LICENSE), except `bringup/omr-multipath-mqvpn`, which is GPL-2.0-only. No warranty.
+[Apache License 2.0](LICENSE), except `bringup/omr-multipath-mqvpn`, which is [GPL-2.0-only](LICENSES/GPL-2.0-only.txt). No warranty.
 
 OpenMPTCProuter, Zenoh and MQVPN are downloaded during setup under their own licenses. If you redistribute a built OMR image, you must meet the GPL obligations of OpenMPTCProuter. See [NOTICE](NOTICE) and [dependencies](docs/DEPENDENCIES.txt).
