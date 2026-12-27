@@ -261,6 +261,7 @@ flowchart TD
 | 役割（`1` 管制 / `2` ロボット） | 全 PC | なし | `--role server` / `--role router` |
 | `ROS_DOMAIN_ID` | 管制 PC | 現在の値 | `--domain <番号>` |
 | ロボットのコード | 管制 PC（台数分、空行で終了） | なし | 後から `./multipath pair add <CODE>` |
+| 全ロボット PC の `ROS_DOMAIN_ID` を管制 PC に揃えるか（yes / no） | 管制 PC（初回のみ） | yes | 後から `./multipath domain --robots same`（揃える）/ `own`（個別） |
 
 名前（`node.id`）は尋ねず、「ホスト名 + この PC 固有の 4 桁」（例: `common-a3f2`）を自動で付けます。ログやルールの `from` / `to` に出る名前なので、分かりやすくしたい場合だけ `./multipath setup --id <名前>` で指定してください。
 
@@ -269,7 +270,8 @@ flowchart TD
 - コードには名前・SSH 接続先・リポジトリの場所などが入っています。パスワードや鍵は含みません。
 - **ロボット側に管制 PC のコードを貼る必要はありません。** `sudo ./multipath omr` が SSH 経由で登録します（ロボット側の `./multipath pair join`）。変更前の `node.json5` は `node.json5.before-<時刻>` に残します。
 - ロボットが別の管制 PC に登録済みのときは、移してよいかを確認してから切り替えます。
-- ロボット自身のノードは今までの `ROS_DOMAIN_ID` のまま使えます。回線上のドメイン（`logical_domain`）だけを管制 PC に合わせます。
+- `ROS_DOMAIN_ID` を揃えると答えると、`sudo ./multipath omr` が各ロボットの `node.json5` と `~/.bashrc` の管理用ブロックを管制 PC の値に変えます。ロボットで動作中のノードは、新しい端末で起動し直すまで元の値のままです。
+- 揃えない場合、ロボット自身のノードは今までの `ROS_DOMAIN_ID` のまま使えます。値が違っても、回線上のドメイン（`logical_domain`）を管制 PC に合わせるので通信できます。1 台だけ変えるには、その PC で `./multipath domain <番号>` を実行します。
 - 通信クラスや許可ルールを使う場合は、全 PC の `config/node.json5` に同じ `communication` を書き、`./multipath validate` で検証できます（`setup` が作るファイルに、`/chatter` だけを双方向に通す例がコメントで入っています。全項目は [`reference.json5`](reference.json5)）。
 
 <details>
@@ -395,6 +397,8 @@ systemctl --user restart rmw-multipath-router
 | `./multipath pair join <CODE>` | ロボット PC（一般ユーザ） | 管制 PC を登録（通常は `omr` が SSH 経由で実行） |
 | `sudo ./multipath omr` | 管制 PC のみ | OMR Server・全ロボットの OMR Router VM・証明書・サービスを構築 |
 | `./multipath status` | 全 PC（一般ユーザ） | Router・物理回線・トンネル・設定反映（`config_apply`）の状態確認 |
+| `./multipath domain [番号]` | 全 PC（一般ユーザ） | この PC の `ROS_DOMAIN_ID` を表示 / 変更 |
+| `./multipath domain --robots same\|own` | 管制 PC（一般ユーザ） | ロボット PC の値を管制 PC に揃える / 個別のままにする（`same` は次の `omr` で反映） |
 | `./multipath verify` | 管制 PC | 全ロボットとの Topic / Service / Action を一括検証 |
 | `./multipath validate [ファイル]` | 全 PC（一般ユーザ） | `node.json5` を反映前に構文・制約チェック |
 | `./multipath stop` / `start` | 全 PC（一般ユーザ） | Router の一時停止 / 再開 |

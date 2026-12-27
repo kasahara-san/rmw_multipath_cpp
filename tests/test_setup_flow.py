@@ -419,3 +419,71 @@ def test_start_after_down_points_to_getting_started(tmp_path):
                             env={**os.environ, 'PATH': f"{tmp_path/'bin'}:{os.environ['PATH']}",
                                  'XDG_CONFIG_HOME': str(tmp_path/'config')})
     assert result.returncode == 2 and 'Get started' in result.stderr
+
+
+def test_the_control_pc_is_asked_once_about_the_robots_domain(monkeypatch, tmp_path, capsys):
+    control = pc(tmp_path, 'control', role='server', domain=42)
+    answers(monkeypatch)
+    onboarding.ask_domains(str(control))                 # no robot yet: not asked
+    onboarding.add_peer(onboarding.pairing_code(str(pc(tmp_path, 'robot', role='router'))), str(control))
+    onboarding.ask_domains(str(control))                 # no answer: nothing is decided
+    assert 'align_robot_domains' not in source(control)['node']
+    left = answers(monkeypatch, 'maybe', 'NO')
+    onboarding.ask_domains(str(control))
+    assert left == [] and source(control)['node']['align_robot_domains'] is False
+    onboarding.ask_domains(str(control))                 # decided: not asked again
+    assert launcher.main(['domain', '--robots', 'same', '--config', str(control)]) == 0
+    assert source(control)['node']['align_robot_domains'] is True
+    assert 'sudo ./multipath omr' in capsys.readouterr().out
+    assert launcher.main(['domain', '--robots', 'same', '--config', str(pc(tmp_path, 'r2', role='router'))]) == 2
+
+
+def test_an_aligned_robot_takes_the_control_pcs_domain(tmp_path):
+    control, robot = pc(tmp_path, 'control', role='server', domain=42), pc(tmp_path, 'robot', role='router')
+    code = onboarding.pairing_code(str(control))
+    onboarding.join_control(code, 'robot', str(robot))              # "no": it keeps 10
+    assert load(robot)['node']['ros_domain_id'] == 10
+    assert onboarding.join_control(code, 'robot', str(robot), domain=42)['changed']
+    assert (load(robot)['node']['ros_domain_id'], load(robot)['node']['logical_domain']) == (42, 42)
+    assert not onboarding.join_control(code, 'robot', str(robot), domain=42)['changed']
+
+
+def test_one_pcs_domain_changes_without_touching_the_others(tmp_path):
+    control, robot = pc(tmp_path, 'control', role='server', domain=42), pc(tmp_path, 'robot', role='router')
+    onboarding.add_peer(onboarding.pairing_code(str(robot)), str(control))
+    onboarding.join_control(onboarding.pairing_code(str(control)), 'robot', str(robot))
+    for path in (control, robot):
+        assert launcher.main(['domain', '7', '--config', str(path)]) == 0
+        # The domain on the network stays, so the other PC still understands this one.
+        assert (load(path)['node']['ros_domain_id'], load(path)['node']['logical_domain']) == (7, 42)
+    assert onboarding.set_domain(7, str(robot)) is None
+    assert launcher.main(['domain', '999', '--config', str(robot)]) == 2
+
+
+@pytest.mark.parametrize('align', [True, False])
+def test_omr_sends_the_domain_only_when_aligning(monkeypatch, tmp_path, align):
+    module, sent = server_module(), []
+    def ssh(argv, input=None, **kwargs):
+        sent.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(module.p, 'as_user', ssh)
+    monkeypatch.setattr(module.p, 'invoking_user', lambda: pwd.getpwuid(os.getuid()))
+    peer = {'id': 'robot', 'ssh': {'user': 'ros', 'host': '192.0.2.1', 'repository': '/repo'}}
+    assert module.deliver(peer, b'bundle', 'rmwmp1-abc', 42 if align else None)
+    assert any('pair join rmwmp1-abc --as robot --domain 42 ||' in text for text in sent) is align
+
+
+def test_refresh_changes_the_domain_and_keeps_overlays(tmp_path):
+    rc, config = tmp_path/'bashrc', pc(tmp_path, 'robot', role='router', domain=42)
+    script = ['bash', str(ROOT/'bringup/install-shell-env.sh')]
+    overlay = tmp_path/'my ws/install/local_setup.bash'
+    overlay.parent.mkdir(parents=True); overlay.touch()
+    environment = dict(os.environ, RMW_MULTIPATH_BASHRC=str(rc), RMW_MULTIPATH_CONFIG_FILE=str(config))
+    def run(*options):
+        subprocess.run([*script, *options], env=environment, check=True, capture_output=True, timeout=60)
+        return rc.read_text()
+    rc.write_text('mine\n')
+    assert run('--refresh') == 'mine\n'                     # --no-shell stays untouched
+    before = run('--overlay', str(tmp_path/'my ws'))
+    onboarding.set_domain(7, str(config))
+    assert run('--refresh') == before.replace('ROS_DOMAIN_ID=42', 'ROS_DOMAIN_ID=7') != before

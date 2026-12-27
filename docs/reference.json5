@@ -10,6 +10,8 @@
     role: "server",                // "server" or "router"; required with peers
     ros_domain_id: 0,               // default: ROS_DOMAIN_ID, else 0
     logical_domain: 0,              // wire domain shared by the PCs; default ros_domain_id
+    align_robot_domains: true,      // control PC only: `omr` gives every robot this PC's
+                                    // ros_domain_id; default false (each keeps its own)
     // router_id: "0123456789abcdef", // optional fixed Zenoh Router id
   },
 

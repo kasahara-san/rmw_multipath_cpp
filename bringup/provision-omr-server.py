@@ -239,9 +239,10 @@ def bundle(robot_id, control_id, robot_peer_id, control_peer_id):
     return data.getvalue()
 
 
-def deliver(peer, payload, code):
+def deliver(peer, payload, code, domain=None):
     """Copy the bundle to the robot, register this control PC there (CODE is its
-    pairing code) and run `sudo ./multipath omr-router`.
+    pairing code) and run `sudo ./multipath omr-router`.  DOMAIN, if given,
+    becomes the robot's ROS_DOMAIN_ID (node.align_robot_domains).
 
     SSH runs as the user who ran sudo here, with their keys and known hosts;
     one connection is shared, so a password (if any) is asked once, and the
@@ -250,6 +251,7 @@ def deliver(peer, payload, code):
     ssh = peer.get('ssh')
     target_dir = Path(user.pw_dir) / 'rmw-multipath-bundles'
     manual = target_dir / f'{peer["id"]}.tar'
+    set_domain = '' if domain is None else f' --domain {domain}'
     def keep_for_manual_copy(reason):
         target_dir.mkdir(mode=0o700, exist_ok=True)
         os.chown(target_dir, user.pw_uid, user.pw_gid)
@@ -259,7 +261,7 @@ def deliver(peer, payload, code):
         print(f'! {peer["id"]}: {reason}.\n'
               f'  Copy {manual} to the robot as ~/.cache/rmw_multipath/omr-bundle.tar (mode 0600),\n'
               f'  then run there:\n'
-              f'    ./multipath pair join {code}\n'
+              f'    ./multipath pair join {code}{set_domain}\n'
               f'    sudo ./multipath omr-router')
         return False
     if not ssh:
@@ -286,7 +288,7 @@ def deliver(peer, payload, code):
         quoted = shlex.quote(repository)
         remote = (f'cd {quoted} 2>/dev/null || {{ echo "ERROR: no repository at {repository} on the robot;'
                   f' clone it there or fix peers[].ssh.repository on the control PC" >&2; exit 64; }}; '
-                  f'./multipath pair join {shlex.quote(code)} --as {shlex.quote(peer["id"])} || {{ '
+                  f'./multipath pair join {shlex.quote(code)} --as {shlex.quote(peer["id"])}{set_domain} || {{ '
                   f'echo "ERROR: the robot was not registered (see above). If it printed only the usage text, its'
                   f' repository is older: run git pull and ./multipath setup there" >&2; exit 66; }}; '
                   f'sudo -v || {{ echo "ERROR: {ssh["user"]} cannot use sudo on the robot;'
@@ -591,7 +593,8 @@ def main():
     else:
         print('== 4/4 OMR Router on each robot', flush=True)
         code = pairing_code(str(config))
-        done = {peer['id']: deliver(peer, bundles[peer['id']], code) for peer in peers}
+        domain = data['node']['ros_domain_id'] if data['node'].get('align_robot_domains') else None
+        done = {peer['id']: deliver(peer, bundles[peer['id']], code, domain) for peer in peers}
         delivered.update({robot: digests[robot] for robot, ok in done.items() if ok})
         write(delivered_file, delivered)
         notes = [f'{robot}: not set up yet; see the messages above, then rerun `sudo ./multipath omr`'

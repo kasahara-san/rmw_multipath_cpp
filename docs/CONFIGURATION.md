@@ -131,6 +131,7 @@ communication: {
 | `role` | `server` / `router` | `server` = OMR Server (control), `router` = OMR Router (robot). Set by `pair` |
 | `ros_domain_id` | integer (default: `ROS_DOMAIN_ID`) | This PC's ROS domain |
 | `logical_domain` | integer (default: `ros_domain_id`) | Domain shared by both PCs; PCs connect even with differing `ROS_DOMAIN_ID` if this matches |
+| `align_robot_domains` | `true` / `false` (default: `false`) | Control PC only. `true`: `sudo ./multipath omr` sets `ros_domain_id` on every robot PC to this PC's value. `false`: each robot keeps its own |
 | `router_id` | lowercase hex, up to 32 digits (default: derived from `id`) | Zenoh Router id. Normally omitted; if set, match it in the peer's `peers[].zenoh_id` |
 
 ---

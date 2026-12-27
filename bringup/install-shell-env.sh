@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Make every new terminal of this user use rmw_multipath_cpp.
 #
-#   bash bringup/install-shell-env.sh [--overlay WORKSPACE]... [--remove]
+#   bash bringup/install-shell-env.sh [--overlay WORKSPACE]... [--remove | --refresh]
 #
 # Writes one managed block at the END of ~/.bashrc, between the markers below.
-# Running it again replaces the block; --remove deletes it.  The previous
+# Running it again replaces the block; --remove deletes it; --refresh only
+# updates ROS_DOMAIN_ID in an existing block and keeps its overlays.  The previous
 # ~/.bashrc is kept as ~/.bashrc.before-multipath-<time>.
 #
 # The block comes last on purpose: it overrides earlier ROS lines such as
@@ -21,6 +22,7 @@ end='# <<< rmw_multipath_cpp <<<'
 
 overlays=()
 remove=false
+refresh=false
 while [[ $# -gt 0 ]]; do
   case $1 in
     --overlay)
@@ -35,7 +37,8 @@ while [[ $# -gt 0 ]]; do
       overlays+=("$ws")
       ;;
     --remove) remove=true; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    --refresh) refresh=true; shift ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "install-shell-env: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -56,7 +59,7 @@ lines=()
 for ws in "${overlays[@]}"; do lines+=("source $(printf %q "$ws")"); done
 # Rewrite exactly: the block is "\n<begin>...<end>\n" appended at the end of
 # the file, so removing it gives back the file byte for byte.
-status=$(BEGIN="$begin" END="$end" REMOVE="$remove" DOMAIN="$domain" \
+status=$(BEGIN="$begin" END="$end" REMOVE="$remove" REFRESH="$refresh" DOMAIN="$domain" \
   ACTIVATE="source $(printf %q "$project/bringup/activate-rmw.sh")" \
   python3 - "$rc" "${lines[@]}" <<'PY'
 import os, shutil, sys, time
@@ -71,7 +74,12 @@ b = text.find("\n" + begin + "\n")
 if b >= 0:
     e = text.find("\n" + end + "\n", b)
     if e >= 0:
+        if os.environ["REFRESH"] == "true":
+            overlays = [line for line in text[b:e].splitlines()
+                        if line.startswith("source ") and line != os.environ["ACTIVATE"]]
         text = text[:b] + text[e + len(end) + 2:]
+if text == current and os.environ["REFRESH"] == "true":
+    print("absent"); raise SystemExit       # setup --no-shell: leave the file alone
 if os.environ["REMOVE"] != "true":
     rows = [begin, "# ROS 2 in every new terminal uses rmw_multipath_cpp. Edit with ./multipath shell.",
             os.environ["ACTIVATE"], *overlays]
@@ -90,6 +98,8 @@ print(f"changed {backup}")
 PY
 )
 case $status in
+  absent) echo "note: ~/.bashrc has no rmw_multipath_cpp block; set ROS_DOMAIN_ID=$domain in your terminals yourself"
+          exit 0 ;;
   unchanged) echo "~/.bashrc already up to date" ;;
   changed\ *) if $remove; then echo "removed the rmw_multipath_cpp block from $rc (previous: ${status#changed })"
               else echo "updated $rc (previous: ${status#changed })"; fi ;;

@@ -76,6 +76,8 @@ cd rmw_multipath_cpp
 ```text
 > ./multipath pair add rmwmp1-...     <- one line per robot
 >                                     <- empty line: done
+ROS_DOMAIN_ID is 10 on this PC. Set the same value on all robot PCs?
+yes or no [yes]:                      <- no: each robot keeps its own
 Set up this PC and these robots now ...? [Y/n]
 ```
 
@@ -119,6 +121,7 @@ Start with `./multipath status`, which shows the Router, the links and whether y
 | Symptom | What to do |
 |---|---|
 | You want to add a robot later | Run `./multipath setup` on it, run the line it prints on the control PC, then `sudo ./multipath omr` |
+| You want another `ROS_DOMAIN_ID` | `./multipath domain <N>` on that PC. PCs with different values still communicate. To give every robot the same value: `./multipath domain --robots same` on the control PC, then `sudo ./multipath omr` |
 | You need a robot's line again | Run `./multipath pair code` on the robot |
 | Two PCs share a name | On the robot, run `./multipath init --force --role router --id <NAME>`, then `./multipath pair code`, and paste the new code on the control PC |
 | `omr` failed for one robot | Fix the reported problem and run `sudo ./multipath omr` again. It is safe to repeat |

@@ -26,6 +26,9 @@ Get started (each PC):
                                   OpenMPTCProuter here and on every paired robot
                                   (over SSH) and enroll the network service.
                                   Rerun it after changing node.json5
+  domain [N] [--robots same|own]  show or change ROS_DOMAIN_ID of this PC; on the
+                                  control PC, choose whether `omr` gives every
+                                  robot the same value or each keeps its own
   ./multipath status              Router and path status
   ./multipath verify              control PC: two-PC check through OpenMPTCProuter
 
@@ -137,6 +140,7 @@ case "$command" in
       launcher configure "$@"
     elif [[ $# -gt 0 ]]; then
       echo "note: config/node.json5 already exists, so these options were not used: $*"
+      echo '  to change ROS_DOMAIN_ID: ./multipath domain N'
       echo '  to start over: ./multipath init --force [--role ROLE] [--id NAME]'
     fi
     role=$(written_role)
@@ -190,6 +194,9 @@ EOF
     [[ $sub == code || $sub == add || $sub == ask || $sub == join ]] || {
       echo 'usage: ./multipath pair code | pair add CODE | pair ask | pair join CODE' >&2; exit 2; }
     launcher pair "$@"
+    if [[ $sub == join && " $* " == *" --domain "* ]]; then
+      bash "$project/bringup/install-shell-env.sh" --refresh
+    fi
     # Pairing can decide the role: install what that role needs.  (`pair join`
     # is followed by omr-router, which does this and restarts the Router.)
     [[ $sub != add ]] || ensure_packages "$(written_role)"
@@ -199,6 +206,17 @@ EOF
     fi
     if [[ $sub == add || $sub == ask ]] && [[ $(written_role) == server ]]; then
       echo 'After the last robot: sudo ./multipath omr'
+    fi
+    ;;
+  domain)
+    [[ $(id -u) -ne 0 ]] || { echo 'run domain as the ROS user, without sudo' >&2; exit 2; }
+    launcher domain "$@"
+    if [[ ${1:-} =~ ^[0-9]+$ || ${2:-} =~ ^[0-9]+$ || ${3:-} =~ ^[0-9]+$ ]]; then
+      bash "$project/bringup/install-shell-env.sh" --refresh
+      if systemctl --user is-active rmw-multipath-router.service >/dev/null 2>&1; then
+        systemctl --user restart rmw-multipath-router.service
+      fi
+      echo 'Restart running ROS nodes in a new terminal; they keep the old value until then.'
     fi
     ;;
   shell)

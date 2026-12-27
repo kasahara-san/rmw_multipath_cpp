@@ -76,6 +76,8 @@ cd rmw_multipath_cpp
 ```text
 > ./multipath pair add rmwmp1-...     ← ロボット1台につき1行
 >                                     ← 空行で終了
+ROS_DOMAIN_ID is 10 on this PC. Set the same value on all robot PCs?
+yes or no [yes]:                      ← 揃えるならyes、個別のままならno
 Set up this PC and these robots now ...? [Y/n]
 ```
 
@@ -119,6 +121,7 @@ ros2 topic echo /chatter          # 管制PC
 | 症状 | 対処 |
 |---|---|
 | ロボットを後から追加したい | そのロボットで`./multipath setup`を実行し、表示された1行を管制PCで実行してから`sudo ./multipath omr` |
+| `ROS_DOMAIN_ID`を変えたい | 変えたいPCで`./multipath domain <番号>`。PCごとに違っていても通信できる。全ロボットを揃えるなら管制PCで`./multipath domain --robots same`、続けて`sudo ./multipath omr` |
 | ロボットの1行をもう一度見たい | ロボットPCで`./multipath pair code` |
 | 名前の重複を指摘された | ロボットPCで`./multipath init --force --role router --id <別名>`、`./multipath pair code`の順に実行し、新しいコードを管制PCに貼る |
 | 一部のロボットで`omr`が失敗した | 表示された問題を直し、`sudo ./multipath omr`を再実行する（何度実行しても安全） |

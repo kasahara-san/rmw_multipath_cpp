@@ -283,6 +283,71 @@ def ask_robots(config=None):
         print(f"  {describe(result)}")
 
 
+def ask_domains(config=None):
+    """Control PC: ask once whether every robot PC takes this PC's ROS_DOMAIN_ID.
+
+    `multipath omr` carries the answer out.  Without an answer the robots keep
+    their own values, which works too: the domain on the network is shared."""
+    path = find_config(config)
+    data, source = load(path), _read_source(path)
+    if not data["peers"] or "align_robot_domains" in source.get("node", {}):
+        return
+    print(f"ROS_DOMAIN_ID is {data['node']['ros_domain_id']} on this PC. Set the same value on all robot PCs?\n"
+          "  yes: every robot PC is changed to it\n"
+          "  no:  each robot PC keeps its own value (they can still communicate)")
+    try:
+        align = _ask("yes or no", "yes", _yes_no)
+    except EOFError:
+        print()
+        return
+    align_domains(align, config)
+
+
+def _yes_no(answer):
+    values = {"y": True, "yes": True, "n": False, "no": False}
+    if answer.lower() not in values:
+        raise ConfigError("answer yes or no")
+    return values[answer.lower()]
+
+
+def align_domains(align, config=None):
+    path = find_config(config)
+    if path is None:
+        raise ConfigError("no configuration found; run `multipath setup` first")
+    if load(path)["node"]["role"] != "server":
+        raise ConfigError("only the control PC decides this for the robots; "
+                          "to change this PC alone: ./multipath domain N")
+    source = _read_source(path)
+    source.setdefault("node", {})["align_robot_domains"] = align
+    return _replace(path, source)
+
+
+def _replace(path, source):
+    """Write SOURCE, keeping the previous file (hand-written comments are lost)."""
+    validate(json.loads(json.dumps(source)))
+    backup = path.with_name(path.name + time.strftime(".before-%Y%m%d-%H%M%S"))
+    shutil.copy2(path, backup)
+    _write(path, source)
+    return str(backup)
+
+
+def set_domain(domain, config=None):
+    """Change the ROS_DOMAIN_ID of this PC only.
+
+    The domain on the network stays as it is, so the other PCs need no change."""
+    path = find_config(config)
+    if path is None:
+        raise ConfigError("no configuration found; run `multipath setup` first")
+    data, source = load(path), _read_source(path)
+    node = source.setdefault("node", {})
+    if node.get("ros_domain_id") == domain:
+        return None
+    if data["peers"]:
+        node.setdefault("logical_domain", data["node"]["logical_domain"])
+    node["ros_domain_id"] = domain
+    return _replace(path, source)
+
+
 def describe(result):
     text = f"{'updated' if result['updated'] else 'added'} {result['peer']}"
     if result.get("ssh"):
@@ -293,11 +358,12 @@ def describe(result):
     return text
 
 
-def join_control(code, expected_id=None, config=None, replace=False, interactive=False):
+def join_control(code, expected_id=None, config=None, replace=False, interactive=False, domain=None):
     """Robot: register the control PC (run over SSH by `multipath omr` there).
 
     A robot that already belongs to this control PC keeps its file, except
-    for the network domain, which the control PC decides."""
+    for the network domain, which the control PC decides, and for its own
+    ROS_DOMAIN_ID when the control PC aligns the robots (DOMAIN)."""
     remote = decode_code(code)
     path = find_config(config)
     if path is None:
@@ -316,7 +382,8 @@ def join_control(code, expected_id=None, config=None, replace=False, interactive
     others = [peer["id"] for peer in data["peers"] if peer["id"] != remote["id"]]
     paired = [peer for peer in data["peers"] if peer["id"] == remote["id"]
               and peer["zenoh_id"] == remote["zenoh_id"]]
-    if paired and not others and data["node"]["logical_domain"] == remote["domain"]:
+    if (paired and not others and data["node"]["logical_domain"] == remote["domain"]
+            and domain in (None, data["node"]["ros_domain_id"])):
         return {"config": str(path), "peer": remote["id"], "changed": False}
     if others and not replace:
         question = f"This robot ({node_id}) belongs to control PC '{', '.join(others)}'. Move it to '{remote['id']}'?"
@@ -330,6 +397,8 @@ def join_control(code, expected_id=None, config=None, replace=False, interactive
     node = source.setdefault("node", {})
     node["role"] = "router"
     # Keep the local domain the robot's own nodes use; map it to the control PC's.
+    if domain is not None:
+        node["ros_domain_id"] = domain
     node.setdefault("ros_domain_id", data["node"]["ros_domain_id"])
     node["logical_domain"] = remote["domain"]
     peer = next(iter(source["peers"]), None)

@@ -883,6 +883,31 @@ def run_plain_router(argv0):
     os.execve(core, [core], environment)
 
 
+def _domain(arguments, onboarding):
+    """`multipath domain`: show or change ROS_DOMAIN_ID in the node file."""
+    if arguments.number is not None:
+        number = onboarding._domain(arguments.number)
+        backup = onboarding.set_domain(number, arguments.config)
+        print(f"ROS_DOMAIN_ID is now {number} on this PC (previous node.json5: {backup})" if backup
+              else f"= ROS_DOMAIN_ID is already {number} on this PC")
+    if arguments.robots:
+        onboarding.align_domains(arguments.robots == "same", arguments.config)
+    path = find_config(arguments.config)
+    if path is None:
+        raise ConfigError("no configuration found; run `multipath setup` first")
+    data = load(path)
+    node = data["node"]
+    if arguments.number is None:
+        print(f"ROS_DOMAIN_ID on this PC: {node['ros_domain_id']}")
+    if node["role"] == "server" and data["peers"]:
+        aligned = node.get("align_robot_domains", False)
+        print("robot PCs: " + (f"set to {node['ros_domain_id']} by `sudo ./multipath omr`" if aligned
+                               else "each keeps its own value"))
+        if aligned and (arguments.number is not None or arguments.robots):
+            print("Run `sudo ./multipath omr` now to change the robot PCs.")
+    return 0
+
+
 def _onboarding(arguments):
     from . import onboarding
     if arguments.command == "init":
@@ -903,6 +928,8 @@ def _onboarding(arguments):
                                       interactive=sys.stdin.isatty())
         print(f"wrote {result['config']} (this PC is {result['node_id']})")
         return 0
+    if arguments.command == "domain":
+        return _domain(arguments, onboarding)
     if arguments.pair_command == "code":
         print(onboarding.pairing_code(arguments.config))
         return 0
@@ -910,10 +937,11 @@ def _onboarding(arguments):
         # Exit status 3: no robot at all, so there is nothing to set up.  Robots
         # registered earlier count: after `multipath down` they need no new line.
         added = onboarding.ask_robots(arguments.config)
+        onboarding.ask_domains(arguments.config)
         return 0 if added or load(find_config(arguments.config))["peers"] else 3
     if arguments.pair_command == "join":
         result = onboarding.join_control(arguments.code, arguments.expected, arguments.config,
-                                         arguments.replace, sys.stdin.isatty())
+                                         arguments.replace, sys.stdin.isatty(), arguments.domain)
         print(f"registered control PC {result['peer']} (previous node.json5: {result['backup']})"
               if result["changed"] else f"= already registered with control PC {result['peer']}")
         return 0
@@ -967,9 +995,15 @@ def main(argv=None):
     join.add_argument("code")
     join.add_argument("--as", dest="expected", help="the name the control PC knows this robot by")
     join.add_argument("--replace", action="store_true", help="leave another control PC without asking")
+    join.add_argument("--domain", type=int, help="also set this robot's ROS_DOMAIN_ID")
     join.add_argument("--config")
+    domain = commands.add_parser("domain", help="show or change this PC's ROS_DOMAIN_ID")
+    domain.add_argument("number", nargs="?", help="0 to 232")
+    domain.add_argument("--robots", choices=("same", "own"),
+                        help="control PC: give every robot this PC's value, or let each keep its own")
+    domain.add_argument("--config")
     arguments = parser.parse_args(argv)
-    if arguments.command in {"init", "configure", "pair"}:
+    if arguments.command in {"init", "configure", "pair", "domain"}:
         try:
             return _onboarding(arguments)
         except (EOFError, KeyboardInterrupt):

@@ -5,7 +5,7 @@ Runs on the control PC.  For each robot in node.json5 (or the ones named),
 it starts tests/rmw_peer.py as a server on the robot over SSH
 (peers[].ssh), runs the client here and reports Topic (reliable and best
 effort, Transient Local), Service and Action results, one robot at a time.
-Both sides use this terminal's ROS_DOMAIN_ID (default 0).
+Each side uses the ROS_DOMAIN_ID of its own node.json5, whatever this terminal has.
 
 No root is needed.  SSH asks for a password once per robot if the robot has
 no key for you.  Reports go to evidence/verify-<time>/ (git-ignored).
@@ -23,6 +23,10 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'control'))
 from multipath.config import ConfigError, find_config, load  # noqa: E402
+
+# Prints the robot's own ROS_DOMAIN_ID, which may differ from this PC's.
+OWN_DOMAIN = ("PYTHONPATH=control python3 -c 'from multipath.config import find_config, load; "
+              "print(load(find_config(None))[\"node\"][\"ros_domain_id\"])'")
 
 
 def ros(command, domain):
@@ -49,7 +53,7 @@ def verify(peer, domain, out, control):
     except subprocess.CalledProcessError as error:
         return {'status': 'FAIL', 'reason': f'SSH to {target} failed: {error.stderr.strip()[-300:]}'}
     remote('pkill -f "rmw_pe[e]r.py server"', check=False)
-    remote(f'cd {repository} && (nohup bash -c {shlex.quote(f"source bringup/activate-rmw.sh && export ROS_DOMAIN_ID={domain} && timeout 100 python3 tests/rmw_peer.py server --output {remote_out}")} '
+    remote(f'cd {repository} && (nohup bash -c {shlex.quote(f"source bringup/activate-rmw.sh && domain=$({OWN_DOMAIN}) && export ROS_DOMAIN_ID=$domain && timeout 100 python3 tests/rmw_peer.py server --output {remote_out}")} '
            f'> /dev/null 2>&1 &)')
     time.sleep(6)
     report_file = out / f'{peer["id"]}.json'
@@ -93,7 +97,10 @@ def main():
                          'the test topics /multipath_test/* cannot cross.  To verify, keep a copy of node.json5, '
                          'remove communication.rules on this PC and the robots (saving applies it), run '
                          'this again, then put the copies back.')
-    domain = int(os.environ.get('ROS_DOMAIN_ID', '0') or 0)
+    domain = data['node']['ros_domain_id']
+    if os.environ.get('ROS_DOMAIN_ID', '') not in ('', str(domain)):
+        print(f'note: this terminal has ROS_DOMAIN_ID={os.environ["ROS_DOMAIN_ID"]}, but node.json5 connects '
+              f'{domain}. ROS commands typed here do not reach the robots; open a new terminal.', flush=True)
     out = ROOT / 'evidence' / time.strftime('verify-%Y%m%d-%H%M%S')
     out.mkdir(parents=True)
     results = {}

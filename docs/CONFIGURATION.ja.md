@@ -131,6 +131,7 @@ communication: {
 | `role` | `server` / `router` | `server` = OMR Server（管制側）、`router` = OMR Router（ロボット側）。`pair` が自動決定 |
 | `ros_domain_id` | 整数（既定: `ROS_DOMAIN_ID`） | この PC の ROS ドメイン |
 | `logical_domain` | 整数（既定: `ros_domain_id`） | 2 台間で共有するドメイン。各 PC の `ROS_DOMAIN_ID` が異なっても、この値を揃えれば通信可能 |
+| `align_robot_domains` | `true` / `false`（既定: `false`） | 管制 PC のみ。`true` なら `sudo ./multipath omr` が全ロボット PC の `ros_domain_id` をこの PC の値に揃える。`false` なら各ロボットの値を保つ |
 | `router_id` | 英小文字 16 進数 32 桁まで（既定: `id` から自動算出） | Zenoh Router 識別子。通常省略。指定時は相手の `peers[].zenoh_id` も同一値にする |
 
 ---

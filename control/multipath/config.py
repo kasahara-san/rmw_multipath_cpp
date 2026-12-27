@@ -205,7 +205,7 @@ def validate(source):
     if not isinstance(peers, list):
         raise ConfigError("peers must be a list")
     node = _object(data.setdefault("node", {}), "node", {
-        "id", "role", "ros_domain_id", "logical_domain", "router_id",
+        "id", "role", "ros_domain_id", "logical_domain", "router_id", "align_robot_domains",
     })
     node.setdefault("id", default_node_id())
     _identifier(node["id"], "node id")
@@ -224,6 +224,10 @@ def validate(source):
     for key in ("ros_domain_id", "logical_domain"):
         if type(node[key]) is not int or not 0 <= node[key] < 2**32 - 1:
             raise ConfigError(f"invalid node.{key}")
+    if type(node.get("align_robot_domains", False)) is not bool:
+        raise ConfigError("node.align_robot_domains must be true or false")
+    if node.get("align_robot_domains") and node["role"] != "server":
+        raise ConfigError("node.align_robot_domains belongs on the control PC (node.role server)")
     if "router_id" in node and (not isinstance(node["router_id"], str) or
             not re.fullmatch(r"[0-9a-f]{1,32}", node["router_id"])):
         raise ConfigError("node.router_id must be a lowercase hexadecimal Zenoh id")

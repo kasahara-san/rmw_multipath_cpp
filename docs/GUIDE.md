@@ -261,6 +261,7 @@ Run as the **unprivileged ROS user** (do not use `sudo`). Doing the robot PCs fi
 | Role (`1` control / `2` robot) | Every PC | none | `--role server` / `--role router` |
 | `ROS_DOMAIN_ID` | Control PC | The current value | `--domain <N>` |
 | The robots' codes | Control PC (one per robot, empty line ends) | none | Later: `./multipath pair add <CODE>` |
+| Give every robot PC this `ROS_DOMAIN_ID` (yes / no) | Control PC (once) | yes | Later: `./multipath domain --robots same` / `own` |
 
 The name (`node.id`) is not asked: it is the host name plus four digits of this PC, for example `common-a3f2`. It appears in logs and in the `from` / `to` of rules; to choose a clearer one, run `./multipath setup --id <NAME>`.
 
@@ -269,7 +270,8 @@ The name (`node.id`) is not asked: it is the host name plus four digits of this 
 - The code holds the name, the SSH address, the repository path and similar values. It holds no password or key.
 - **You do not paste the control PC's code on the robots.** `sudo ./multipath omr` registers it over SSH (`./multipath pair join` on the robot). The previous file is kept as `node.json5.before-<time>`.
 - If a robot already belongs to another control PC, you are asked before it is moved.
-- The robot's own nodes keep their `ROS_DOMAIN_ID`; only the domain on the network (`logical_domain`) follows the control PC.
+- If you answer yes to the `ROS_DOMAIN_ID` question, `sudo ./multipath omr` changes `node.json5` and the managed `~/.bashrc` block on each robot to the control PC's value. Nodes already running there keep the old value until you restart them in a new terminal.
+- If you answer no, the robot's own nodes keep their `ROS_DOMAIN_ID`. Different values still communicate, because the domain on the network (`logical_domain`) follows the control PC. To change one PC, run `./multipath domain <N>` there.
 - To use communication classes and rules, add the same `communication` section to `config/node.json5` on every PC and check it with `./multipath validate` (the file `setup` writes contains a commented-out example that passes only `/chatter`, both ways; every field: [`reference.json5`](reference.json5)).
 
 <details>
@@ -395,6 +397,8 @@ systemctl --user restart rmw-multipath-router
 | `./multipath pair join <CODE>` | Robot PC (ROS user) | Register the control PC (normally run by `omr` over SSH) |
 | `sudo ./multipath omr` | Control PC only | Provision OMR Server, every robot's OMR Router VM, PKI, and services |
 | `./multipath status` | Every PC (ROS user) | Inspect Router, physical links, tunnels, and `config_apply` status |
+| `./multipath domain [N]` | Every PC (ROS user) | Show / change `ROS_DOMAIN_ID` of this PC |
+| `./multipath domain --robots same\|own` | Control PC (ROS user) | Give robots this PC's value / let each keep its own (`same` takes effect at the next `omr`) |
 | `./multipath verify` | Control PC | End-to-end Topic / Service / Action check against every robot |
 | `./multipath validate [FILE]` | Every PC (ROS user) | Validate `node.json5` syntax and constraints without applying |
 | `./multipath stop` / `start` | Every PC (ROS user) | Pause / resume the Router |
