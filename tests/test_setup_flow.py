@@ -203,13 +203,15 @@ def test_omr_registers_itself_on_the_robot_before_root_work(monkeypatch, tmp_pat
 
 class Units:
     """systemctl with a fixed set of running units."""
-    def __init__(self, *running):
-        self.running, self.calls = running, []
+    def __init__(self, *running, stops=False):
+        self.running, self.stops, self.calls = running, stops, []
 
     def __call__(self, argv, **kwargs):
         import fnmatch
         self.calls.append([str(a) for a in argv])
-        patterns = [a for a in argv if str(a).endswith('.service')]
+        patterns = [a for a in argv if str(a).endswith(('.service', '.path'))]
+        if argv[1] in ('disable', 'stop') and self.stops:
+            self.running = tuple(u for u in self.running if u not in argv)
         rows = [u for u in self.running if any(fnmatch.fnmatch(u, pattern) for pattern in patterns)]
         return subprocess.CompletedProcess(argv, 0, ''.join(f'{u} loaded active\n' for u in rows), '')
 
@@ -358,3 +360,62 @@ def test_a_bidirectional_topic_is_rate_limited_on_both_pcs(tmp_path, node, role,
                    'from': 'c', 'to': 'r', 'bidirectional': True}]}})
     router = json.loads(Path(generate(data, tmp_path)['files']['router.json5']).read_text())
     assert [rule['freq'] for item in router['downsampling'] for rule in item['rules']] == [5]
+
+
+def test_down_stops_every_service_of_this_program_and_no_other(monkeypatch):
+    ours = ('rmw-multipath-apply.path', 'multipath-addresses.service', 'multipath-peer-network.service',
+            'rmw-multipath-omr.service', 'multipath-server-l2.service', 'multipath-ss-auto-server.service',
+            'multipath-mqvpn-auto-server-robot.service', 'systemd-nspawn@rmw-omr-server.service',
+            'rmw-multipath-omr-server-network.service', 'multipath-server-autoip-fa1f.service', *ROBOT_UNITS)
+    others = ('mptcp.service', 'ic120-omr.service', 'multipathd.service', 'systemd-nspawn@other.service')
+    monkeypatch.setattr(p, 'exclusive', lambda: None)
+    units = Units(*ours, *others, stops=True)
+    monkeypatch.setattr(p.subprocess, 'run', units)
+    p.stop_everything()
+    assert units.running == others
+    # The watch goes first, so that nothing is applied while stopping.
+    assert units.changes()[0] == ['systemctl', 'disable', '--now', 'rmw-multipath-apply.path']
+    before = len(units.changes())
+    p.stop_everything()                                   # again: nothing left to do
+    assert len(units.changes()) == before
+    monkeypatch.setattr(p.subprocess, 'run', Units(*ours))  # refuses to stop
+    with pytest.raises(SystemExit, match='still running'):
+        p.stop_everything()
+
+
+def test_down_prints_how_to_restore_the_overlays():
+    spec = importlib.util.spec_from_file_location('down', ROOT/'bringup/down.py')
+    down = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(down)
+    block = '\n'.join(['source /other/install/local_setup.bash', down.BEGIN,
+                       'source /repo/bringup/activate-rmw.sh', r'source /ws/my\ robot/install/local_setup.bash',
+                       'export ROS_DOMAIN_ID=10', down.END])
+    assert down.setup_command(block) == "./multipath setup --overlay '/ws/my robot'"
+    assert down.setup_command('') == './multipath setup'
+
+
+def test_after_down_registered_robots_need_no_new_line(monkeypatch, tmp_path):
+    from multipath import launcher
+    control = pc(tmp_path, 'control', role='server')
+    ask = ['pair', 'ask', '--config', str(control)]
+    answers(monkeypatch, '')
+    assert launcher.main(ask) == 3        # no robot yet: nothing to set up
+    onboarding.add_peer(onboarding.pairing_code(str(pc(tmp_path, 'robot', role='router'))), str(control))
+    answers(monkeypatch, '')
+    assert launcher.main(ask) == 0        # setup goes on to offer `omr`
+
+
+def test_start_after_down_points_to_getting_started(tmp_path):
+    import os
+    import subprocess
+    (tmp_path/'bin').mkdir()
+    fake = tmp_path/'bin/systemctl'
+    fake.write_text('#!/bin/sh\nexit 1\n')      # the user service is disabled
+    fake.chmod(0o755)
+    unit = tmp_path/'config/systemd/user/rmw-multipath-router.service'
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    result = subprocess.run([str(ROOT/'multipath'), 'start'], capture_output=True, text=True, timeout=30,
+                            env={**os.environ, 'PATH': f"{tmp_path/'bin'}:{os.environ['PATH']}",
+                                 'XDG_CONFIG_HOME': str(tmp_path/'config')})
+    assert result.returncode == 2 and 'Get started' in result.stderr

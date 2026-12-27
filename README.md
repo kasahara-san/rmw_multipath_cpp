@@ -93,6 +93,24 @@ ros2 topic echo /chatter          # control PC
 ```
 
 <details>
+<summary><b>Stop and restart</b></summary>
+<br>
+
+After `setup`, everything starts by itself at every login. Run these on the PC you want to stop.
+
+| To | Stop | Start again |
+|---|---|---|
+| Pause it | `./multipath stop` (until the next login) | `./multipath start` |
+| Use another RMW in one terminal | `export RMW_IMPLEMENTATION=rmw_fastrtps_cpp` | Open a new terminal |
+| Turn it off, also after a reboot | `sudo ./multipath down` | Repeat the steps above from **1** |
+
+`stop` stops the Router that relays ROS 2 traffic. `down` also stops OpenMPTCProuter and the network services, and removes the `~/.bashrc` block. Stop your ROS 2 nodes first.
+
+`start` does not work after `down`. Run `./multipath setup` on each robot PC you shut down, then on the control PC (no `git clone` needed). The control PC needs it even if you shut down only a robot. `node.json5` and the pairing are kept, so `setup` does not ask for the role; skip the pasting with an empty line and answer `Y`.
+
+</details>
+
+<details>
 <summary><b>If something fails</b></summary>
 <br>
 

@@ -397,6 +397,8 @@ systemctl --user restart rmw-multipath-router
 | `./multipath status` | Every PC (ROS user) | Inspect Router, physical links, tunnels, and `config_apply` status |
 | `./multipath verify` | Control PC | End-to-end Topic / Service / Action check against every robot |
 | `./multipath validate [FILE]` | Every PC (ROS user) | Validate `node.json5` syntax and constraints without applying |
+| `./multipath stop` / `start` | Every PC (ROS user) | Pause / resume the Router |
+| `sudo ./multipath down` | The PC to stop | Stop the Router, OMR and network services, also at boot, and remove the `~/.bashrc` block (settings and certificates stay). Start again from step 1 of the README |
 | `./multipath shell [--overlay WS] [--remove]` | Every PC (ROS user) | Rewrite or remove the managed `~/.bashrc` block |
 | `sudo ./multipath enroll` | Target PC | Re-enroll that PC's ROS network service only |
 | `./multipath help` | Every PC | Show all available subcommands |

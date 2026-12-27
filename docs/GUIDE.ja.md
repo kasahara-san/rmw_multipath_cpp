@@ -397,6 +397,8 @@ systemctl --user restart rmw-multipath-router
 | `./multipath status` | 全 PC（一般ユーザ） | Router・物理回線・トンネル・設定反映（`config_apply`）の状態確認 |
 | `./multipath verify` | 管制 PC | 全ロボットとの Topic / Service / Action を一括検証 |
 | `./multipath validate [ファイル]` | 全 PC（一般ユーザ） | `node.json5` を反映前に構文・制約チェック |
+| `./multipath stop` / `start` | 全 PC（一般ユーザ） | Router の一時停止 / 再開 |
+| `sudo ./multipath down` | 対象 PC | Router・OMR・ネットワークサービスをすべて停止し、自動起動と `~/.bashrc` の設定も外す（設定ファイルと証明書は残す）。再開は README の「起動」の手順 1 から |
 | `./multipath shell [--overlay WS] [--remove]` | 全 PC（一般ユーザ） | `~/.bashrc` の管理ブロックを再作成または削除 |
 | `sudo ./multipath enroll` | 対象 PC | その PC の ROS ネットワークサービスのみ再登録 |
 | `./multipath help` | 全 PC | その他のサブコマンド一覧を表示 |

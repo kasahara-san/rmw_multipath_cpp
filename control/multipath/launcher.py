@@ -907,8 +907,10 @@ def _onboarding(arguments):
         print(onboarding.pairing_code(arguments.config))
         return 0
     if arguments.pair_command == "ask":
-        # Exit status 3: nothing was added (the caller has nothing to restart).
-        return 0 if onboarding.ask_robots(arguments.config) else 3
+        # Exit status 3: no robot at all, so there is nothing to set up.  Robots
+        # registered earlier count: after `multipath down` they need no new line.
+        added = onboarding.ask_robots(arguments.config)
+        return 0 if added or load(find_config(arguments.config))["peers"] else 3
     if arguments.pair_command == "join":
         result = onboarding.join_control(arguments.code, arguments.expected, arguments.config,
                                          arguments.replace, sys.stdin.isatty())

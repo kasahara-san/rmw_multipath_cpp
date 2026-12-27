@@ -355,19 +355,46 @@ ROLE_UNITS = {
 BACKEND = "multipath-backend-"
 
 
+def units_in_use(patterns, enabled=True):
+    """Units (service names without suffix, or full names) that run or start at boot."""
+    patterns = [name if name.endswith((".path", ".service")) else name + ".service" for name in patterns]
+    commands = [["systemctl", "list-units", "--plain", "--no-legend", "--state=active,activating"]]
+    if enabled:
+        commands.append(["systemctl", "list-unit-files", "--plain", "--no-legend", "--state=enabled"])
+    names = set()
+    for command in commands:
+        listing = subprocess.run([*command, *patterns], capture_output=True, text=True).stdout
+        names |= {line.split()[0] for line in listing.splitlines() if line.split()}
+    return sorted(names)
+
+
 def leftover_units(role, node, peers):
     """(services of the other role, backends of pairings node.json5 no longer has)."""
-    def in_use(patterns):
-        names = set()
-        for command in (["systemctl", "list-units", "--plain", "--no-legend", "--state=active,activating"],
-                        ["systemctl", "list-unit-files", "--plain", "--no-legend", "--state=enabled"]):
-            listing = subprocess.run([*command, *[f"{name}.service" for name in patterns]],
-                                     capture_output=True, text=True).stdout
-            names |= {line.split()[0] for line in listing.splitlines() if line.split()}
-        return sorted(names)
     wanted = {f"{BACKEND}{node}-{peer}.service" for peer in peers}
-    other = in_use(ROLE_UNITS["router" if role == "server" else "server"])
-    return other, [unit for unit in in_use([BACKEND + "*"]) if unit not in wanted]
+    other = units_in_use(ROLE_UNITS["router" if role == "server" else "server"])
+    return other, [unit for unit in units_in_use([BACKEND + "*"]) if unit not in wanted]
+
+
+def stop_everything():
+    """`multipath down`: stop this PC's root services and keep them off at boot.
+
+    Profiles, certificates and the OMR images stay, so that `multipath omr`
+    starts the same setup again."""
+    exclusive()
+    watch = [f"{APPLY_UNIT}.path"]   # first: it must not start an apply meanwhile
+    services = ["multipath-peer-network", "rmw-multipath-omr", BACKEND + "*",
+                *ROLE_UNITS["router"], *ROLE_UNITS["server"], "multipath-addresses"]
+    for patterns in (watch, services):
+        units = units_in_use(patterns)
+        if units:
+            run("systemctl", "disable", "--now", *units)
+    # Started by multipath-server-l2 with systemd-run: no unit file to disable.
+    helpers = units_in_use(["multipath-server-autoip-*"], enabled=False)
+    if helpers:
+        run("systemctl", "stop", *helpers)
+    running = units_in_use(watch + services + ["multipath-server-autoip-*"])
+    if running:
+        raise SystemExit("ERROR: still running or enabled: " + " ".join(running))
 
 
 def retire_leftovers(data, assume_yes=False):

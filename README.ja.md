@@ -93,6 +93,24 @@ ros2 topic echo /chatter          # 管制PC
 ```
 
 <details>
+<summary><b>止める・再開する</b></summary>
+<br>
+
+`setup`の後は、ログインのたびに自動で起動します。止めたいPCで実行してください。
+
+| やりたいこと | 止める | 再開する |
+|---|---|---|
+| 一時的に止める | `./multipath stop`（次のログインまで） | `./multipath start` |
+| このターミナルだけ別のRMWを使う | `export RMW_IMPLEMENTATION=rmw_fastrtps_cpp` | 新しいターミナルを開く |
+| 完全に止める（再起動後も動かさない） | `sudo ./multipath down` | 上の手順**1**からやり直す |
+
+`stop`が止めるのは、ROS 2の通信を中継するRouterです。`down`は、OpenMPTCProuterやネットワークのサービスも止め、`~/.bashrc`の設定も外します。止める前に、ROS 2のノードを終了してください。
+
+`down`の後は、`start`では再開しません。`git clone`は不要で、止めたロボットPC、管制PCの順に`./multipath setup`を実行します。ロボットPCだけを止めた場合も、管制PCでの実行が必要です。`node.json5`とペアリングは残っているので、役割は聞かれず、貼り付けは空行で飛ばして`Y`と答えます。
+
+</details>
+
+<details>
 <summary><b>うまくいかないとき</b></summary>
 <br>
 
