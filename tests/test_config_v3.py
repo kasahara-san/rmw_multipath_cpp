@@ -21,7 +21,7 @@ def minimal_source():
 
 
 def test_all_json5_examples_validate_and_generate(tmp_path):
-    for source in sorted([*(ROOT / "examples").glob("*.json5"), *(ROOT / "tests/fixtures").glob("*.json5")]):
+    for source in sorted([ROOT / "docs/reference.json5", *(ROOT / "tests/fixtures").glob("*.json5")]):
         data = load(source)
         output = tmp_path / source.stem
         manifest = generate(data, output)

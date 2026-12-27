@@ -259,9 +259,10 @@ flowchart TD
 | 質問 | 尋ねる PC | 既定値（Enter） | 事前に指定するオプション |
 |---|---|---|---|
 | 役割（`1` 管制 / `2` ロボット） | 全 PC | なし | `--role server` / `--role router` |
-| 名前（`node.id`） | ロボット PC | ホスト名 + この PC 固有の 4 桁 | `--id <名前>` |
 | `ROS_DOMAIN_ID` | 管制 PC | 現在の値 | `--domain <番号>` |
 | ロボットのコード | 管制 PC（台数分、空行で終了） | なし | 後から `./multipath pair add <CODE>` |
+
+名前（`node.id`）は尋ねず、「ホスト名 + この PC 固有の 4 桁」（例: `common-a3f2`）を自動で付けます。ログやルールの `from` / `to` に出る名前なので、分かりやすくしたい場合だけ `./multipath setup --id <名前>` で指定してください。
 
 **ペアリングの仕組み：**
 - ロボット PC の `setup` は最後に `./multipath pair add rmwmp1-…` という 1 行を表示します。これを管制 PC に貼ります（`setup` の入力欄でも、コマンドとしてでも可）。再表示は `./multipath pair code` です。
@@ -269,7 +270,7 @@ flowchart TD
 - **ロボット側に管制 PC のコードを貼る必要はありません。** `sudo ./multipath omr` が SSH 経由で登録します（ロボット側の `./multipath pair join`）。変更前の `node.json5` は `node.json5.before-<時刻>` に残します。
 - ロボットが別の管制 PC に登録済みのときは、移してよいかを確認してから切り替えます。
 - ロボット自身のノードは今までの `ROS_DOMAIN_ID` のまま使えます。回線上のドメイン（`logical_domain`）だけを管制 PC に合わせます。
-- 通信クラスや許可ルールを使う場合は、全 PC の `config/node.json5` に同じ `communication` を書き、`./multipath validate` で検証できます（サンプル: [`examples/control-pc.json5`](../examples/control-pc.json5)）。
+- 通信クラスや許可ルールを使う場合は、全 PC の `config/node.json5` に同じ `communication` を書き、`./multipath validate` で検証できます（`setup` が作るファイルに、`/chatter` だけを双方向に通す例がコメントで入っています。全項目は [`reference.json5`](reference.json5)）。
 
 <details>
 <summary>シェル環境（<code>~/.bashrc</code>）の設定オプション</summary>
@@ -613,7 +614,6 @@ sudo bash bringup/install-omr-agent.sh \
 | [`ros2_ws/src/rmw_multipath_cpp/`](../ros2_ws/src/rmw_multipath_cpp/) | C++ の RMW と Router の中核 |
 | [`control/multipath/`](../control/multipath/) | 設定、ポリシー、Router 実行時処理、OMR 境界、root サービス |
 | [`bringup/`](../bringup/) | ビルド、登録、OMR Server/Router 構築、サービス、障害注入・評価起動 |
-| [`examples/`](../examples/) | 設定サンプル（[`examples/README.md`](../examples/README.md)） |
 | [`tests/`](../tests/) | 単体テスト（`python3 -m pytest`）、2 台検証、実機試験、性能評価 |
 | [`docs/`](.) | 仕様、検証記録、制約、ライセンス（[`docs/README.md`](README.md)） |
 | [`patches/`](../patches/) | 第三者ソフトへのパッチ記録 |

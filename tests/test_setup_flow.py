@@ -51,9 +51,9 @@ def source(path):
     return json5.loads(path.read_text())
 
 
-def test_a_robot_is_asked_its_role_and_name_only(monkeypatch, tmp_path):
+def test_a_robot_is_asked_its_role_only(monkeypatch, tmp_path):
     monkeypatch.setattr(onboarding, 'suggested_node_id', lambda: 'common-a3f2')
-    left = answers(monkeypatch, '3', '2', 'Bad Name', '')
+    left = answers(monkeypatch, '3', '2')
     path = tmp_path/'node.json5'
     onboarding.configure(interactive=True, output=str(path))
     assert left == []
@@ -263,3 +263,98 @@ def test_closing_the_terminal_during_a_question_is_not_a_crash(monkeypatch, tmp_
     answers(monkeypatch)
     assert launcher.main(['configure']) == 130
     assert not (tmp_path/'repository/config/node.json5').exists()
+
+
+def uncomment_chatter(path):
+    """What the user does: remove the slashes from `communication` to `},`."""
+    text = path.read_text()
+    start = text.index('  // communication: {')
+    end = text.index('  // },\n', start) + len('  // },\n')
+    path.write_text(text[:start] + text[start:end].replace('  // ', '  ') + text[end:])
+
+
+def test_the_generated_file_passes_everything_until_the_example_is_enabled(tmp_path):
+    from multipath.router import generate
+    control = pc(tmp_path, 'control', role='server')
+    robots = [pc(tmp_path, name, role='router') for name in ('robot-a', 'robot-b')]
+    assert 'CONTROL-PC-NAME' in robots[0].read_text() and 'ROBOT-NAME' in control.read_text()
+    for robot in robots:
+        onboarding.add_peer(onboarding.pairing_code(str(robot)), str(control))
+        onboarding.join_control(onboarding.pairing_code(str(control)), None, str(robot))
+    files = [control, *robots]
+    ports = []
+    for path in files:
+        assert '何も設定しなければ、すべての通信が' in path.read_text() and '-NAME' not in path.read_text()
+        data = load(path)
+        assert data['communication']['unlisted'] == 'allow' and data['communication']['rules'] == []
+        ports.append({c['port'] for c in data['communication']['classes'].values()})
+        uncomment_chatter(path)
+        data = load(path)
+        assert data['communication']['unlisted'] == 'deny'
+        # The port that `omr` set up stays in use: no new root setup is needed.
+        assert {c['port'] for c in data['communication']['classes'].values()} == ports[-1]
+        generate(data, tmp_path/path.stem)
+    rules = [[(r['name'], r['from'], r['to'], r['bidirectional']) for r in load(path)['communication']['rules']]
+             for path in files]
+    assert rules[1] == [('/chatter', 'control', 'robot-a', True)]
+    assert rules[2] == [('/chatter', 'control', 'robot-b', True)]
+    assert rules[0] == rules[1] + rules[2]
+    # Both PCs let /chatter data in and out; nothing else has a data rule.
+    for path, peers in ((control, {'robot-a', 'robot-b'}), (robots[0], {'control'}), (robots[1], {'control'})):
+        assert topic_flows(path, tmp_path/'acl') == {
+            (peer, '10/chatter/*/*'): {'ingress', 'egress'} for peer in peers}
+
+
+def test_enabled_rules_survive_adding_a_robot(tmp_path):
+    control = pc(tmp_path, 'control', role='server')
+    onboarding.add_peer(onboarding.pairing_code(str(pc(tmp_path, 'robot-a', role='router'))), str(control))
+    uncomment_chatter(control)
+    onboarding.add_peer(onboarding.pairing_code(str(pc(tmp_path, 'robot-b', role='router'))), str(control))
+    assert [r['to'] for r in load(control)['communication']['rules']] == ['robot-a']
+    assert '// communication' not in control.read_text()
+
+
+def topic_flows(path, output):
+    """{(peer, key): directions in which the Router passes that topic's data}."""
+    from multipath.router import generate
+    manifest = generate(load(path), output)
+    acl = json.loads(Path(manifest['files']['router.json5']).read_text())['access_control']
+    assert acl['default_permission'] == 'deny'
+    rules, flows = {rule['id']: rule for rule in acl['rules']}, {}
+    for policy in acl['policies']:
+        for rule in (rules[name] for name in policy['rules']):
+            for key in rule['key_exprs']:
+                if 'put' in rule['messages'] and not key.startswith('@') and '/@adv/' not in key \
+                        and policy['subjects'] != ['local']:
+                    flows.setdefault((policy['subjects'][0], key), set()).update(rule['flows'])
+    return flows
+
+
+def test_bidirectional_applies_to_topics_only(tmp_path):
+    from multipath.config import expand_rules, validate
+    def pairs(*rules):
+        data = validate({'node': {'id': 'c', 'role': 'server'}, 'peers': [{'id': 'r'}],
+                         'communication': {'rules': [dict({'from': 'c', 'to': 'r'}, **rule) for rule in rules]}})
+        return [(rule['name'], rule['from'], rule['to']) for rule in expand_rules(data)]
+    topic = dict(kind='topic', name='/t', type='std_msgs/msg/String')
+    assert pairs(topic) == [('/t', 'c', 'r')]
+    assert pairs(dict(topic, bidirectional=True)) == [('/t', 'c', 'r'), ('/t', 'r', 'c')]
+    # An explicit rule for the reverse direction decides that direction.
+    reverse = dict(topic, **{'from': 'r', 'to': 'c'})
+    assert pairs(dict(topic, bidirectional=True), dict(reverse, allow=False)) == [('/t', 'c', 'r')]
+    assert pairs(dict(topic, bidirectional=True), reverse) == [('/t', 'c', 'r'), ('/t', 'r', 'c')]
+    # The robot must not gain the right to call the control PC's service.
+    assert pairs(dict(kind='service', name='/s', type='std_srvs/srv/Trigger')) == [('/s', 'c', 'r')]
+
+
+@pytest.mark.parametrize('node, role, peer', [('c', 'server', 'r'), ('r', 'router', 'c')])
+def test_a_bidirectional_topic_is_rate_limited_on_both_pcs(tmp_path, node, role, peer):
+    from multipath.config import validate
+    from multipath.router import generate
+    data = validate({'node': {'id': node, 'role': role}, 'peers': [{'id': peer}], 'communication': {
+        'classes': {'slow': {'priority': 4, 'reliability': 'best_effort', 'transport': 'mpquic',
+                             'maximum_frequency_hz': 5}},
+        'rules': [{'kind': 'topic', 'name': '/t', 'type': 'std_msgs/msg/String', 'class': 'slow',
+                   'from': 'c', 'to': 'r', 'bidirectional': True}]}})
+    router = json.loads(Path(generate(data, tmp_path)['files']['router.json5']).read_text())
+    assert [rule['freq'] for item in router['downsampling'] for rule in item['rules']] == [5]

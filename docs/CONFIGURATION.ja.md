@@ -28,7 +28,7 @@
 | 種類 | 置き場所 | 作成方法 |
 |---|---|---|
 | 利用者の設定 | `config/node.json5`（リポジトリ内） | `setup` / `pair` で生成し、必要箇所のみ編集 |
-| 全項目の注釈付き見本 | [`examples/reference.json5`](../examples/reference.json5) | — |
+| 全項目の注釈付き見本 | [`docs/reference.json5`](reference.json5) | — |
 | root 用の生成物 | `/etc/multipath/*.json`、`/etc/rmw-multipath/` | `sudo ./multipath omr` が自動生成 |
 | 秘密情報 | `/etc/rmw-multipath/credentials/`（MQVPN PSK・TLS、Shadowsocks）、`/var/lib/multipath/pki`（CA） | 管制 PC で `omr` が生成し各ロボットへ SSH 配布（git 除外・画面非表示） |
 
@@ -91,7 +91,7 @@ communication: {
 | `class` | `classes` で定義した名前 | 適用する通信クラス |
 | `from`, `to` | `node.id` / `peers[].id` | 方向（Topic: 発行側→購読側、Service/Action: 呼出側→提供側） |
 | `allow` | `true`（既定） / `false` | `false` で明示的に遮断 |
-| `bidirectional` | 既定: Service・Action は `true`、Topic は `false` | 逆方向も許可 |
+| `bidirectional` | 既定: Service・Action は `true`、Topic は `false` | Topic: 逆方向も許可。Service・Action は応答が常に返る（`to` 側からの呼び出しは許可しない） |
 | `timeout_ms` | `1`〜`3600000`（既定: クラスの `timeout_ms`） | 当該 Service・Action 個別の応答待ち上限 |
 
 ### 全体設定（`communication` 直下）
@@ -185,6 +185,6 @@ communication: {
 | `peers[].namespaces` | 記録用。ROS 名の制限には不使用（制限は `rules` で記述） |
 | `peers[].certificate_common_name` | 記録用。相手認証は `omr` 発行の証明書と識別子で実施 |
 
-全項目に注釈を付けた見本は [`examples/reference.json5`](../examples/reference.json5) を参照してください。
+全項目に注釈を付けた見本は [`docs/reference.json5`](reference.json5) を参照してください。
 
 </details>

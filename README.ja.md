@@ -62,7 +62,7 @@ rmw_zenohでも、アクセス制御や優先度は[設定ファイル](https://
 
 </details>
 
-**1.** 各ロボットPC：入れる（役割は`2`、名前はEnter）。最後に、管制PCに貼る1行が表示される
+**1.** 各ロボットPC：入れる（役割は`2`）。最後に、管制PCに貼る1行が表示される
 
 ```sh
 sudo apt install -y git
@@ -115,7 +115,20 @@ ros2 topic echo /chatter          # 管制PC
 <summary><b>優先度と、送る通信を決める</b></summary>
 <br>
 
-初期状態では、すべての通信が同じ優先度で相手に届きます。変えるには、全PCの`config/node.json5`に同じ`communication`を追加します。
+何も設定しなければ、すべての通信が同じ優先度で相手に届きます（全通）。
+
+通す通信を絞る例は、`setup`が作る`config/node.json5`に、自分のPCと相手の名前入りでコメントアウトしてあります。両方のPCで`//`を外すと、`/chatter`だけが双方向に通ります。
+
+```json5
+communication: {
+  rules: [
+    { kind: "topic", name: "/chatter", type: "std_msgs/msg/String",
+      from: "control", to: "robot", bidirectional: true },
+  ],
+}
+```
+
+通信ごとに優先度も変えるには、`classes`を加えます。
 
 ```json5
 communication: {
@@ -132,9 +145,9 @@ communication: {
 }
 ```
 
-`from`と`to`には各PCの`node.id`（初期値はホスト名）を書きます。ルールを1つでも書くと、書いていない通信はPCの外に出なくなります。
+`from`と`to`には各PCの`node.id`（初期値はホスト名 + 4桁）を書きます。ルールを1つでも書くと、書いていない通信はPCの外に出なくなります。
 
-保存すると数秒で反映されます。事前の確認には`./multipath validate`を使います。見本は[examples](examples/README.md)にあります。
+保存すると数秒で反映されます。事前の確認には`./multipath validate`を使います。全項目の説明は[reference.json5](docs/reference.json5)にあります。
 
 </details>
 

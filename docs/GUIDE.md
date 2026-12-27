@@ -259,9 +259,10 @@ Run as the **unprivileged ROS user** (do not use `sudo`). Doing the robot PCs fi
 | Question | Asked on | Default (Enter) | Option to answer it beforehand |
 |---|---|---|---|
 | Role (`1` control / `2` robot) | Every PC | none | `--role server` / `--role router` |
-| Name (`node.id`) | Robot PC | Host name plus four digits of this PC | `--id <NAME>` |
 | `ROS_DOMAIN_ID` | Control PC | The current value | `--domain <N>` |
 | The robots' codes | Control PC (one per robot, empty line ends) | none | Later: `./multipath pair add <CODE>` |
+
+The name (`node.id`) is not asked: it is the host name plus four digits of this PC, for example `common-a3f2`. It appears in logs and in the `from` / `to` of rules; to choose a clearer one, run `./multipath setup --id <NAME>`.
 
 **How pairing works:**
 - `setup` on a robot PC ends by printing one line, `./multipath pair add rmwmp1-…`. Paste it on the control PC, into its `setup` or as a command. `./multipath pair code` prints it again.
@@ -269,7 +270,7 @@ Run as the **unprivileged ROS user** (do not use `sudo`). Doing the robot PCs fi
 - **You do not paste the control PC's code on the robots.** `sudo ./multipath omr` registers it over SSH (`./multipath pair join` on the robot). The previous file is kept as `node.json5.before-<time>`.
 - If a robot already belongs to another control PC, you are asked before it is moved.
 - The robot's own nodes keep their `ROS_DOMAIN_ID`; only the domain on the network (`logical_domain`) follows the control PC.
-- To use communication classes and rules, add the same `communication` section to `config/node.json5` on every PC and check it with `./multipath validate` (sample: [`examples/control-pc.json5`](../examples/control-pc.json5)).
+- To use communication classes and rules, add the same `communication` section to `config/node.json5` on every PC and check it with `./multipath validate` (the file `setup` writes contains a commented-out example that passes only `/chatter`, both ways; every field: [`reference.json5`](reference.json5)).
 
 <details>
 <summary>Shell environment (<code>~/.bashrc</code>) options</summary>
@@ -611,7 +612,6 @@ Enrollment bounds which interfaces, peers, routes, ports, and credentials the ro
 | [`ros2_ws/src/rmw_multipath_cpp/`](../ros2_ws/src/rmw_multipath_cpp/) | C++ RMW and Router core |
 | [`control/multipath/`](../control/multipath/) | Configuration, policy, Router runtime, OMR boundary, and root services |
 | [`bringup/`](../bringup/) | Build, enrollment, OMR Server/Router provisioning, services, fault injection, and evaluation launchers |
-| [`examples/`](../examples/) | Configuration examples ([`examples/README.md`](../examples/README.md)) |
 | [`tests/`](../tests/) | Unit tests (`python3 -m pytest`), two-PC verification, live and performance tests |
 | [`docs/`](.) | Specifications, validation records, limitations, and licenses ([`docs/README.md`](README.md)) |
 | [`patches/`](../patches/) | Third-party patch records |

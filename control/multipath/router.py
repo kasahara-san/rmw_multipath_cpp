@@ -248,12 +248,23 @@ def _qos(data):
         return rows, downsampling
     seen = set()
     for rule in expand_rules(data):
+        settings = classes[rule["class"]]
+        key = _data_key(domain, rule["name"])
+        # Before the check below: the outgoing half of a bidirectional topic
+        # can come second, and one limit per topic serves every peer.
+        limited = ("rate", rule["name"], rule["class"])
+        if (rule["kind"] == "topic" and rule["from"] == data["node"]["id"] and
+                "maximum_frequency_hz" in settings and limited not in seen):
+            seen.add(limited)
+            downsampling.append({
+                "id": f"rate-{len(downsampling)}", "flows": ["egress"],
+                "link_protocols": ["tcp", "udp"], "messages": ["put"],
+                "rules": [{"key_expr": key, "freq": settings["maximum_frequency_hz"]}],
+            })
         identity = (rule["kind"], rule["name"], rule["class"])
         if identity in seen:
             continue
         seen.add(identity)
-        settings = classes[rule["class"]]
-        key = _data_key(domain, rule["name"])
         rows.append({
             "id": f"class-{len(rows)}", "key_exprs": [key, key + "/@adv/**"],
             # Zenoh network QoS overwrite deliberately excludes replies: the
@@ -269,13 +280,6 @@ def _qos(data):
                 "multipath_class": settings["port"],
             },
         })
-        if (rule["kind"] == "topic" and rule["from"] == data["node"]["id"] and
-                "maximum_frequency_hz" in settings):
-            downsampling.append({
-                "id": f"rate-{len(downsampling)}", "flows": ["egress"],
-                "link_protocols": ["tcp", "udp"], "messages": ["put"],
-                "rules": [{"key_expr": key, "freq": settings["maximum_frequency_hz"]}],
-            })
     return rows, downsampling
 
 

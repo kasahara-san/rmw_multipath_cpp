@@ -62,7 +62,7 @@ rmw_zenoh can also do access control and priorities if you add them to its [conf
 
 </details>
 
-**1.** Each robot PC: install (answer `2` for the role and press Enter for the name). It ends by printing one line for the control PC
+**1.** Each robot PC: install (answer `2` for the role). It ends by printing one line for the control PC
 
 ```sh
 sudo apt install -y git
@@ -115,7 +115,20 @@ Start with `./multipath status`, which shows the Router, the links and whether y
 <summary><b>Set priorities and choose what is sent</b></summary>
 <br>
 
-At first, all traffic crosses with the same priority. To change that, add the same `communication` section to `config/node.json5` on every PC.
+With nothing set, all traffic crosses with the same priority.
+
+To pass only some of it, start from the example in the `config/node.json5` that `setup` wrote: it is commented out and already names your PCs. Remove the `//` on both PCs, and only `/chatter` crosses, in both directions.
+
+```json5
+communication: {
+  rules: [
+    { kind: "topic", name: "/chatter", type: "std_msgs/msg/String",
+      from: "control", to: "robot", bidirectional: true },
+  ],
+}
+```
+
+To give traffic different priorities as well, add `classes`:
 
 ```json5
 communication: {
@@ -132,9 +145,9 @@ communication: {
 }
 ```
 
-`from` and `to` are the `node.id` of each PC, which is its hostname by default. Once you add a rule, anything not listed stays on its own PC.
+`from` and `to` are the `node.id` of each PC, by default its hostname plus four digits. Once you add a rule, anything not listed stays on its own PC.
 
-Saving the file applies it within seconds. Check it first with `./multipath validate`. Samples are in [examples](examples/README.md).
+Saving the file applies it within seconds. Check it first with `./multipath validate`. Every field is described in [reference.json5](docs/reference.json5).
 
 </details>
 

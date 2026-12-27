@@ -543,13 +543,23 @@ def _check_runtime_allocations(data):
 
 
 def expand_rules(data):
-    """Expand one ROS Action into its three Services and two Topics."""
+    """Expand one ROS Action into its three Services and two Topics, and a
+    bidirectional Topic into one rule per direction.
+
+    Services and Actions always carry their replies; `bidirectional` (their
+    default) does not let the other PC call them."""
     result = []
+    topics = {(rule["name"], rule["from"], rule["to"]) for rule in data["communication"]["rules"]
+              if rule["kind"] == "topic"}
     for rule in data["communication"]["rules"]:
         if not rule["allow"]:
             continue
         if rule["kind"] != "action":
             result.append(copy.deepcopy(rule))
+            # A rule written for the reverse direction (even allow: false) wins.
+            if (rule["kind"] == "topic" and rule["bidirectional"] and
+                    (rule["name"], rule["to"], rule["from"]) not in topics):
+                result.append(dict(copy.deepcopy(rule), **{"from": rule["to"], "to": rule["from"]}))
             continue
         base = {key: copy.deepcopy(value) for key, value in rule.items() if key not in {"kind", "name", "type"}}
         action_type = rule["type"].replace("/action/", "/srv/")

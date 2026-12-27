@@ -1,7 +1,7 @@
 """Every node.json5 key that multipath.config accepts is documented.
 
 The docs/CONFIGURATION tables (English and Japanese) are the user's specification and
-examples/reference.json5 shows every field; a key added to the validator
+docs/reference.json5 shows every field; a key added to the validator
 without documentation fails here."""
 from pathlib import Path
 import re
@@ -33,19 +33,18 @@ def test_configuration_tables_cover_every_key():
 
 
 def test_reference_shows_every_key():
-    text = (ROOT / 'examples/reference.json5').read_text()
+    text = (ROOT / 'docs/reference.json5').read_text()
     missing = sorted(k for k in accepted_keys() if not re.search(r'\b' + k + r'\b', text))
     assert not missing, f'reference.json5 does not show: {missing}'
 
 
-def test_user_samples_are_ready_for_omr():
-    """The samples in examples/README.md pass validation and what `omr` checks."""
+def test_multi_robot_files_are_ready_for_omr():
+    """The multi-robot files pass validation and what `omr` checks."""
     import sys
     sys.path.insert(0, str(ROOT/'control'))
     from multipath.config import load
-    sample, fixtures = ROOT/'examples/control-pc.json5', ROOT/'tests/fixtures'
-    for path in (sample, *(fixtures/f'multi-robot-{name}.json5' for name in ('control', 'a', 'b'))):
-        name, data = path.name, load(path)
+    for name in ('control', 'a', 'b'):
+        data = load(ROOT/f'tests/fixtures/multi-robot-{name}.json5')
         assert data['omr']['management_interfaces'], name
         ids = {data['node']['id'], *(peer['id'] for peer in data['peers'])}
         for peer in data['peers']:
@@ -56,20 +55,8 @@ def test_user_samples_are_ready_for_omr():
             assert {rule['from'], rule['to']} <= ids, (name, rule['name'])
 
 
-def test_the_sample_communication_also_fits_the_robot():
-    """The sample tells the user to copy its communication section to the robot."""
-    import json5
-    from multipath.config import validate
-    source = json5.loads((ROOT/'examples/control-pc.json5').read_text())
-    source['node'] = {'id': 'robot1', 'role': 'router'}
-    source['peers'] = [{'id': 'control'}]
-    assert validate(source)['communication']['unlisted'] == 'deny'
-
-
-def test_example_links_exist():
-    """No document points at an example that was moved or removed."""
-    for path in [*ROOT.glob('README*.md'), *(ROOT/'docs').glob('*.md'), *(ROOT/'examples').glob('*')]:
-        text = path.read_text()
-        prefix = 'examples/' if path.parent.name != 'examples' else ''
-        for name in re.findall(r'\(' + r'(?:\.\./)?' + prefix + r'([A-Za-z0-9_-]+\.(?:json5|json|yaml|md))\)', text):
-            assert (ROOT/'examples'/name).exists(), f'{path.name}: {name}'
+def test_local_links_in_the_documents_exist():
+    """No document points at a file that was moved or removed."""
+    for path in [*ROOT.glob('README*.md'), *(ROOT/'docs').glob('*.md')]:
+        for target in re.findall(r'\]\(([^)#:\s]+)(?:#[^)]*)?\)', path.read_text()):
+            assert (path.parent/target).exists(), f'{path.name}: {target}'

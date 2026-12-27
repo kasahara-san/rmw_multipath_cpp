@@ -51,7 +51,6 @@ Other commands:
                                   `omr` over SSH; by hand only after copying
                                   the bundle it prints)
   sudo ./multipath enroll         re-enroll the network service only
-  examples                        list configuration examples
   docs                            print the documentation index
   help                            show this help
 
@@ -243,9 +242,6 @@ EOF
     else
       printf 'source %q\n' "$project/bringup/activate-rmw.sh"
     fi
-    ;;
-  examples)
-    printf '%s\n' "$project/examples/README.md"
     ;;
   docs)
     printf '%s\n' "$project/docs/README.md"
