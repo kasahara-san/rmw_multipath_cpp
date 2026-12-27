@@ -103,6 +103,7 @@ After `setup`, everything starts by itself at every login. Run these on the PC y
 | To | Stop | Start again |
 |---|---|---|
 | Pause it | `./multipath stop` (until the next login) | `./multipath start` |
+| Pause the container or VM too | `./multipath stop`, then `sudo ./multipath omr-stop` (until the next boot) | `sudo ./multipath omr-start`, then `./multipath start` |
 | Use another RMW in one terminal | `export RMW_IMPLEMENTATION=rmw_fastrtps_cpp` | Open a new terminal |
 | Turn it off, also after a reboot | `sudo ./multipath down` | Repeat the steps above from **1** |
 

@@ -47,6 +47,9 @@ Other commands:
                                   it over SSH; by hand only without SSH)
   stop                            stop the Router: no ROS traffic of this RMW
                                   until `start` or the next login
+  sudo ./multipath omr-stop       pause OpenMPTCProuter and its services on this
+                                  PC until omr-start or the next boot
+  sudo ./multipath omr-start      start them again
   sudo ./multipath down           stop everything on this PC, also at boot:
                                   Router, OpenMPTCProuter, network services,
                                   ~/.bashrc block (settings are kept); start
@@ -232,6 +235,10 @@ EOF
   omr-router)
     [[ $(id -u) -eq 0 ]] || { echo 'run with sudo: sudo ./multipath omr-router' >&2; exit 2; }
     exec python3 "$project/bringup/provision-omr-router.py" "$@"
+    ;;
+  omr-stop|omr-start)
+    [[ $(id -u) -eq 0 ]] || { echo "run with sudo: sudo ./multipath $command" >&2; exit 2; }
+    exec python3 "$project/bringup/omr-power.py" "${command#omr-}" "$@"
     ;;
   verify)
     exec python3 "$project/tests/verify_robots.py" "$@"

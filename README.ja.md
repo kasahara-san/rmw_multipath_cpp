@@ -103,6 +103,7 @@ ros2 topic echo /chatter          # 管制PC
 | やりたいこと | 止める | 再開する |
 |---|---|---|
 | 一時的に止める | `./multipath stop`（次のログインまで） | `./multipath start` |
+| コンテナやVMも一時的に止める | `./multipath stop`の後に`sudo ./multipath omr-stop`（次のPC起動まで） | `sudo ./multipath omr-start`の後に`./multipath start` |
 | このターミナルだけ別のRMWを使う | `export RMW_IMPLEMENTATION=rmw_fastrtps_cpp` | 新しいターミナルを開く |
 | 完全に止める（再起動後も動かさない） | `sudo ./multipath down` | 上の手順**1**からやり直す |
 
