@@ -44,6 +44,16 @@ def rlink(y,mid): return f'M{X1} {mid}C{X1-110} {mid} {X1-90} {y} {X1-210} {y}H{
 def still(ys,mid): return '<g class="still">'+''.join(f'<circle cx="{x}" cy="{y}" r="4.6" fill="{c}"/>' for y in ys for x,c in((400,BLUE),(440,GREEN),(520,BLUE),(560,GREEN)))+'</g>'
 def label(y,n): return f'<text x="480" y="{y-16}" text-anchor="middle" font-size="15" class="d">{n}</text>'
 
+def box(c,s): return f'<rect x="{-s/2}" y="{-s/2}" width="{s}" height="{s}" rx="{s/4.4:.1f}" fill="{c}"/>'
+def legend(cx,y,keys='bg'):
+    """What each moving mark is, centred on cx."""
+    items=dict(b=('Command',98),g=('State',72),a=('Log',60),x=('Not allowed',110))
+    x=cx-(sum(items[k][1] for k in keys)+26*(len(keys)-1))/2; o=''
+    for k in keys:
+        n,w=items[k]; c=dict(b=BLUE,g=GREEN,a=AMBER,x='#8b9bb4')[k]
+        o+=f'<g transform="translate({x+7:.0f} {y})">'+(box(c,14) if k=='a' else f'<circle r="6" fill="{c}"/>')+f'<text x="15" y="5" font-size="16">{n}</text></g>'; x+=w+26
+    return o
+
 # 1 ---- hero
 def hero():
     T,mid=6,262; L=[('Wired',172),('Wi-Fi',262),('Mesh',352)]
@@ -57,7 +67,7 @@ def hero():
             for i in range(num):
                 t=((i+k/3)*T/num+rnd.uniform(-.1,.1))%T
                 b.append(mover(T,p(y,mid),[(t,0),(t+1.9,1)],use(c)))
-    b+=['</g>',still([y for _,y in L],mid),robot(108,mid),desk(852,mid)]
+    b+=['</g>',still([y for _,y in L],mid),robot(108,mid),desk(852,mid),legend(480,402)]
     return doc(960,430,'rmw_multipath_cpp','A robot and a control PC exchange ROS 2 traffic over wired, Wi-Fi and mesh links at the same time.',b)
 
 # 2 ---- priority
@@ -107,13 +117,14 @@ def priority():
         mv.append(f'<circle cx="236" cy="{DROP}" fill="none" stroke="{RED}" stroke-width="2.5" r="5" opacity="0">'+anim('r',T,[(0,5),(t+.95,5),(t+1.4,24),(T,24)])+anim('opacity',T,[(0,0),(t+.94,0),(t+.95,1),(t+1.4,0),(T,0)])+'</circle>')
     b+=['<g class="mv">']+mv+['</g>']
     for x,n,vals in cols:
-        b.append(f'<rect x="{x-52}" y="84" width="104" height="{H-84-22 if n=="L7" else 292}" rx="14" fill="#1b2a49" fill-opacity=".55" stroke="#47608f" stroke-width="1.5"/><text x="{x}" y="116" text-anchor="middle" font-size="22" font-weight="700">{n}</text>')
+        b.append(f'<rect x="{x-52}" y="84" width="104" height="{H-84-22 if n=="L7" else 292}" rx="14" fill="#1b2a49" fill-opacity=".55" stroke="#47608f" stroke-width="1.5"/><text x="{x}" y="109" text-anchor="middle" font-size="22" font-weight="700">{n}</text><text x="{x}" y="133" text-anchor="middle" font-size="15" class="d">{dict(L7="Topic",L4="Port",L3="Priority")[n]}</text>')
         for c,t in vals.items(): b.append(f'<rect x="{x-44}" y="{Y[c]-15}" width="88" height="30" rx="9" fill="#0d1526" stroke="{col[c]}" stroke-width="1.5"/><text x="{x}" y="{Y[c]+5}" text-anchor="middle" class="m" font-size="15" style="fill:{col[c]}">{t}</text>')
     b.append(f'<rect x="192" y="{DROP-15}" width="88" height="30" rx="9" fill="#0d1526" stroke="{RED}" stroke-width="1.5"/><text x="236" y="{DROP+5}" text-anchor="middle" class="m" font-size="15" style="fill:{RED}">/debug</text>')
     b.append(f'<circle cx="62" cy="{mid}" r="38" fill="#0d1526" stroke="#dbe6f8" stroke-width="3"/><text x="62" y="{mid+6}" text-anchor="middle" font-size="16" font-weight="700">ROS 2</text>')
     b.append(f'<circle cx="805" cy="{mid}" r="7" fill="#dbe6f8"/>')
     for y,n in zip(outs,('Wired','Wi-Fi','Mesh')): b.append(f'<text x="918" y="{y-14}" text-anchor="middle" font-size="14" class="d">{n}</text>')
     b.append('<g class="still">'+''.join(f'<circle cx="{x}" cy="{Y[c]}" r="5" fill="{col[c]}"/>' for c,xs in(('b',(340,550,720)),('g',(330,540)),('a',(560,585))) for x in xs)+'</g>')
+    b.append(legend(620,DROP,'bgax'))
     return doc(960,H,'Commands first','ROS 2 messages are sorted by topic at layer 7, given their own port at layer 4 and a DSCP mark at layer 3. Commands pass while a burst of logs waits. A topic that is not allowed stops at layer 7.',b)
 
 # 3 ---- failover
@@ -146,6 +157,7 @@ def failover():
     for t,c in((A,RED),(B,GREEN)):
         b.append(f'<circle class="mv" cx="{X}" cy="{mid}" r="8" fill="none" stroke="{c}" stroke-width="4" opacity="0">'+anim('r',T,[(0,8),(t,8),(t+.8,95),(T,95)])+anim('opacity',T,[(0,0),(t-.01,0),(t,.9),(t+.8,0),(T,0)])+'</circle>')
     b+=[still([L[0][1],L[2][1]],mid),robot(108,mid),desk(852,mid)]
+    b.append(legend(480,358))
     # delivery trace: flat through the cut
     x0,x1,yb=168,792,430; sx=lambda t:x0+(x1-x0)*t/T
     b.append(f'<rect x="{sx(A):.0f}" y="380" width="{sx(B)-sx(A):.0f}" height="56" rx="6" fill="{RED}" opacity=".16"/><path d="M{x0} {yb+6}H{x1}" stroke="#2d4066" stroke-width="2"/>')
@@ -174,6 +186,7 @@ def roles():
         b.append(s(.78,x,y-6,robot(0,0))+f'<g fill="none" stroke="{GREEN}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><rect x="{x-37}" y="{y-30}" width="25" height="18" rx="3" fill="#0d1526"/><path d="M{x-30} {y-21}H{x-19}"/></g>')
     b.append(f'<text x="195" y="262" text-anchor="middle" font-size="22" font-weight="700" style="fill:{BLUE}">Control PC</text>'
              f'<text x="882" y="146" text-anchor="middle" font-size="22" font-weight="700" style="fill:{GREEN}">Robot PC</text><text x="882" y="172" text-anchor="middle" font-size="16" class="d">1 to 32</text>')
+    b.append(legend(500,268))
     return doc(960,H,'Control PC and robot PCs','The control PC is the computer an operator sits at. A robot PC is the computer on board each robot. One control PC connects to between 1 and 32 robots.',b)
 
 # 5 ---- comparison with the RMW this one is built on
@@ -195,7 +208,7 @@ def compare():
     seq=['g','b','x','g','a']; cut=lambda t:A<=t<B
     n=round(T/.3)
     for i in range(n):
-        t=i*T/n; c=seq[i%5]; sh=GREY if c=='x' else use(c)
+        t=i*T/n; c=seq[i%5]; sh=GREY if c=='x' else box(AMBER,16) if c=='a' else use(c)
         if not cut(t):
             b.append(mover(T,f'M{X1} {y1}H{X0}' if c=='b' else one,[(t,0),(A,(A-t)/dur)] if t<A<t+dur else [(t,0),(t+dur,1)],sh))
         if c=='x':   # stopped at the sender
@@ -211,9 +224,7 @@ def compare():
     b.append('</g>')
     b.append(f'<path d="M{X0+36} {m+36}V{m+68}" stroke="{RED}" stroke-width="4" stroke-linecap="round"/>')
     for y in(y1,m): b+=[robot(108,y),desk(852,y)]
-    lx=250
-    for c,n_,w in((BLUE,'Command',130),(GREEN,'State',100),(AMBER,'Log',90),('#8b9bb4','Not allowed',120)):
-        b.append(f'<circle cx="{lx}" cy="509" r="5" fill="{c}"/><text x="{lx+13}" y="514" font-size="15" class="d">{n_}</text>'); lx+=w
+    b.append(legend(480,509,'bgax'))
     b.append(still([y1,*ys],m))
     return doc(960,H,'rmw_zenoh with default settings and rmw_multipath_cpp','Top: rmw_zenoh with default settings sends everything over one link and stops while it is cut. Bottom: rmw_multipath_cpp stops a topic that is not allowed at the sender and keeps the rest flowing over the other links.',b)
 for n,fn in(('hero',hero),('priority',priority),('failover',failover),('roles',roles),('compare',compare)): (OUT/f'{n}.svg').write_text(fn())

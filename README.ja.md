@@ -2,21 +2,27 @@
 
 [English](README.md) | **日本語**
 
+</div>
+
 <p align="center"><img src="docs/hero.svg" width="960" alt="ロボットと管制PCが、有線・Wi-Fi・メッシュの3回線で同時にROS 2通信をしている。"></p>
 
-いつものROS 2ノードを、そのまま複数回線で。
+**どの回線も、同時に使う。** 青い点は管制PCからの指令、緑の点はロボットからの状態です。いつものROS 2ノードのまま、有線・Wi-Fi・メッシュに分かれて流れます。
 
 <p align="center"><img src="docs/priority.svg" width="960" alt="ROS 2の通信をL7でTopicごとに選別し、L4でポートを分け、L3でDSCPを付ける。ログが待つ間に指令が先に通り、許可していないTopicはL7で止まる。"></p>
 
+**指令を先に通す。** L7でTopicごとに分け、L4で別々のポートに流し、L3でパケットに優先度（DSCP）を付けます。黄色い四角は大きなログで、指令（青）と状態（緑）の合間に送られます。許可していない通信（灰色）はL7で止まり、PCの外に出ません。
+
 <p align="center"><img src="docs/failover.svg" width="960" alt="Wi-Fiが切れると、有線とメッシュに通信が移って途切れず続き、Wi-Fiは復旧後に戻る。12秒の遮断試験で99.7%を受信した。"></p>
 
-</div>
+**回線が切れても続く。** Wi-Fiが切れると、通信は残りの回線に移り、復旧すると戻ります。下の緑の線は届いた通信量、赤い帯は切れている間です。
 
 <details>
 <summary><b>他のRMWとの違い</b></summary>
 <br>
 
 <img src="docs/compare.svg" width="960" alt="上はrmw_zenohの既定設定。1回線に全通信を流し、回線が切れている間は止まる。下はrmw_multipath_cpp。許可していないTopicを送信元で止め、残りは別の回線で流れ続ける。">
+
+青は指令、緑は状態、黄色い四角はログ、灰色は許可していない通信です。
 
 | | rmw_zenoh（既定設定） | rmw_multipath_cpp |
 |---|---|---|
@@ -31,6 +37,8 @@ rmw_zenohでも、アクセス制御や優先度は[設定ファイル](https://
 ## 起動
 
 <p align="center"><img src="docs/roles.svg" width="960" alt="管制PCは、操作者が机で使うPC。ロボットPCは、各ロボットに載っているPC。管制PC 1台にロボットPCを1〜32台つなぐ。"></p>
+
+**管制PC**は操作者が使うPC、**ロボットPC**は機体に載せるPCです。
 
 <details>
 <summary><b>必要なもの</b></summary>
