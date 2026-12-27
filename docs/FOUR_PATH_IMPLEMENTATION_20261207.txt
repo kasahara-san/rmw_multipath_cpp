@@ -57,8 +57,8 @@ Internet経路である。
 4. 設定とroot登録
 
 利用者設定:
-- examples/letnote-v3-control.json5
-- examples/letnote-v3-robot.json5
+- tests/fixtures/letnote-v3-control.json5
+- tests/fixtures/letnote-v3-robot.json5
 
 root管理設定:
 - /etc/multipath/addressing.json
@@ -186,7 +186,7 @@ FAIL:
 12. 起動・状態確認・停止
 
   cd /home/common/com_env/rmw_multipath
-  source bringup/activate-rmw.sh examples/letnote-v3-control.json5
+  source bringup/activate-rmw.sh tests/fixtures/letnote-v3-control.json5
   export RMW_IMPLEMENTATION=rmw_multipath_cpp
   ros2 run demo_nodes_cpp talker
 
@@ -198,7 +198,7 @@ FAIL:
 状態:
 
   PYTHONPATH=control python3 -m multipath status \
-    --config examples/letnote-v3-control.json5
+    --config tests/fixtures/letnote-v3-control.json5
   cat /run/multipath-peer-network/status.json
   systemctl status rmw-multipath-omr.service multipath-peer-network.service
   ros2 topic list

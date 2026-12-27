@@ -43,8 +43,9 @@ def test_user_samples_are_ready_for_omr():
     import sys
     sys.path.insert(0, str(ROOT/'control'))
     from multipath.config import load
-    for name in ('control-pc', 'robot-pc', 'multi-robot-control', 'multi-robot-a', 'multi-robot-b'):
-        data = load(ROOT/'examples'/f'{name}.json5')
+    sample, fixtures = ROOT/'examples/control-pc.json5', ROOT/'tests/fixtures'
+    for path in (sample, *(fixtures/f'multi-robot-{name}.json5' for name in ('control', 'a', 'b'))):
+        name, data = path.name, load(path)
         assert data['omr']['management_interfaces'], name
         ids = {data['node']['id'], *(peer['id'] for peer in data['peers'])}
         for peer in data['peers']:
@@ -53,7 +54,22 @@ def test_user_samples_are_ready_for_omr():
                 assert peer.get('ssh'), name
         for rule in data['communication']['rules']:
             assert {rule['from'], rule['to']} <= ids, (name, rule['name'])
-    control = (ROOT/'examples/control-pc.json5').read_text()
-    robot = (ROOT/'examples/robot-pc.json5').read_text()
-    marker = '// ---- written by hand'
-    assert control[control.index(marker):] == robot[robot.index(marker):]
+
+
+def test_the_sample_communication_also_fits_the_robot():
+    """The sample tells the user to copy its communication section to the robot."""
+    import json5
+    from multipath.config import validate
+    source = json5.loads((ROOT/'examples/control-pc.json5').read_text())
+    source['node'] = {'id': 'robot1', 'role': 'router'}
+    source['peers'] = [{'id': 'control'}]
+    assert validate(source)['communication']['unlisted'] == 'deny'
+
+
+def test_example_links_exist():
+    """No document points at an example that was moved or removed."""
+    for path in [*ROOT.glob('README*.md'), *(ROOT/'docs').glob('*.md'), *(ROOT/'examples').glob('*')]:
+        text = path.read_text()
+        prefix = 'examples/' if path.parent.name != 'examples' else ''
+        for name in re.findall(r'\(' + r'(?:\.\./)?' + prefix + r'([A-Za-z0-9_-]+\.(?:json5|json|yaml|md))\)', text):
+            assert (ROOT/'examples'/name).exists(), f'{path.name}: {name}'

@@ -19,7 +19,7 @@ SCP=['scp','-q','-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=/dev/nu
 # Path of this repository on the robot PC (default: the same path as here).
 REMOTE_ROOT=os.environ.get('RMW_MULTIPATH_REMOTE_ROOT',str(Path(__file__).resolve().parents[1]))
 REMOTE_TOOL=REMOTE_ROOT+'/bringup/network-impair.py'
-REMOTE_CONFIG=REMOTE_ROOT+'/examples/performance-evaluation-paths.json'
+REMOTE_CONFIG=REMOTE_ROOT+'/tests/fixtures/performance-evaluation-paths.json'
 REMOTE_STATE='/run/rmw-multipath-performance-netem/state.json'
 OUT=ROOT/'evidence/performance-evaluation-20261207'
 ALIASES={'wifi1':('192.168.50.20','192.168.50.10'),
@@ -121,10 +121,10 @@ def interface_map(remote_side=False):
     if key in INTERFACE_CACHE:
         return dict(INTERFACE_CACHE[key])
     tool=REMOTE_TOOL if remote_side else str(ROOT/'bringup/network-impair.py')
-    config=REMOTE_CONFIG if remote_side else str(ROOT/'examples/performance-evaluation-paths.json')
+    config=REMOTE_CONFIG if remote_side else str(ROOT/'tests/fixtures/performance-evaluation-paths.json')
     raw=(remote(f'python3 {shlex.quote(tool)} --config {shlex.quote(config)} list',capture_output=True).stdout
          if remote_side else command(['python3',tool,'--config',config,'list'],capture_output=True).stdout)
-    rows=json.loads(raw)['paths']; result={};aliases=json.loads((ROOT/'examples/performance-evaluation-paths.json').read_text())['paths']
+    rows=json.loads(raw)['paths']; result={};aliases=json.loads((ROOT/'tests/fixtures/performance-evaluation-paths.json').read_text())['paths']
     for name,(control,robot) in ALIASES.items():
         address=robot if remote_side else control
         physical=set(aliases[name].get('physical_ids',[]))

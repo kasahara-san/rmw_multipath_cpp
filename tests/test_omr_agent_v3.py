@@ -13,7 +13,7 @@ ROOT = Path(__file__).parents[1]
 
 
 def intent(tmp_path, example="minimal.json5"):
-    manifest = generate(load(ROOT / "examples" / example), tmp_path)
+    manifest = generate(load(ROOT / "tests/fixtures" / example), tmp_path)
     return json.loads(Path(manifest["files"]["omr.json"]).read_text())
 
 

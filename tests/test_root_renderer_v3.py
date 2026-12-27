@@ -11,7 +11,7 @@ ROOT = Path(__file__).parents[1]
 
 
 def test_production_renderer_delegates_mixed_transports_per_peer(tmp_path):
-    source = json5.loads((ROOT / "examples/multi-robot-control.json5").read_text())
+    source = json5.loads((ROOT / "tests/fixtures/multi-robot-control.json5").read_text())
     source["omr"]["interfaces"] = ["eth1", "eth2"]
     source["omr"]["management_interfaces"] = ["eth0"]
     for peer in source["peers"]:

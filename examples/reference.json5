@@ -1,6 +1,6 @@
 // Complete schema-v3 reference.  Every section is optional: an empty file is
 // a valid single-PC setup, and `multipath init` / `multipath pair` write the
-// few values two PCs need (see simple-server.json5).  Values below are
+// few values two PCs need (see control-pc.json5).  Values below are
 // examples; omitted fields are derived or defaulted by multipath.config.
 {
   schema_version: 3,              // optional, default 3

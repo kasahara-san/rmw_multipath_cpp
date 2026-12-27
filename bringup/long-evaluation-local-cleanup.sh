@@ -2,7 +2,7 @@
 set +e
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/evidence/long-performance-evaluation-20261207
-python3 "$root/bringup/network-impair.py" --config "$root/examples/performance-evaluation-paths.json" \
+python3 "$root/bringup/network-impair.py" --config "$root/tests/fixtures/performance-evaluation-paths.json" \
   --state /run/rmw-long-evaluation-control-netem/state.json restore >>"$out/cleanup.log" 2>&1
 if [[ -f /run/rmw-long-evaluation/remote-root-key ]]; then
   for peer in 192.168.50.10 192.168.51.10 192.168.62.10; do

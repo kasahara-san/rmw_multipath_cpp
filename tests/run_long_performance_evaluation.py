@@ -29,7 +29,7 @@ COMMON_KEY = ROOT / "state/secrets/letnote_ed25519"
 ROOT_KEY = Path("/run/rmw-long-evaluation/remote-root-key")
 KNOWN_HOSTS = Path("/home/common/.ssh/known_hosts")
 NETEM = ROOT / "bringup/network-impair.py"
-NETEM_CONFIG = ROOT / "examples/performance-evaluation-paths.json"
+NETEM_CONFIG = ROOT / "tests/fixtures/performance-evaluation-paths.json"
 LOCAL_NETEM_STATE = Path("/run/rmw-long-evaluation-control-netem/state.json")
 PATH_ADDRESSES = {
     "wifi1": ("192.168.50.20", "192.168.50.10"),

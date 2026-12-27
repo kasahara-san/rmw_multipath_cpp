@@ -145,7 +145,7 @@ bytesだった。protocolと負荷が違うため、MPTCPとMPQUICの合計byte�
 7. 負荷付与CLI
 
 実装: bringup/network-impair.py
-path alias: examples/performance-evaluation-paths.json
+path alias: tests/fixtures/performance-evaluation-paths.json
 
 このCLIは、/run/multipath-peer-network/status.jsonの相互認証済み物理IDから
 NICを解決する。CLIへNIC名を渡すことはできない。default route、routed ingress、
@@ -155,26 +155,26 @@ NICを解決する。CLIへNIC名を渡すことはできない。default route�
 使用例:
 
   sudo python3 bringup/network-impair.py \
-    --config examples/performance-evaluation-paths.json list
+    --config tests/fixtures/performance-evaluation-paths.json list
 
   sudo python3 bringup/network-impair.py \
-    --config examples/performance-evaluation-paths.json \
+    --config tests/fixtures/performance-evaluation-paths.json \
     apply --path wifi1 --rate-mbit 10
 
   sudo python3 bringup/network-impair.py \
-    --config examples/performance-evaluation-paths.json \
+    --config tests/fixtures/performance-evaluation-paths.json \
     apply --path wifi2 --path rajant --loss-percent 100
 
   sudo python3 bringup/network-impair.py \
-    --config examples/performance-evaluation-paths.json \
+    --config tests/fixtures/performance-evaluation-paths.json \
     apply --path wifi1 --delay-ms 100 --jitter-ms 20 \
     --loss-percent 20 --append
 
   sudo python3 bringup/network-impair.py \
-    --config examples/performance-evaluation-paths.json status
+    --config tests/fixtures/performance-evaluation-paths.json status
 
   sudo python3 bringup/network-impair.py \
-    --config examples/performance-evaluation-paths.json restore
+    --config tests/fixtures/performance-evaluation-paths.json restore
 
 8. 再現方法と成果物
 

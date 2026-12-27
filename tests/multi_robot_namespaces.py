@@ -39,9 +39,9 @@ def main():
     report = {"status": "FAIL", "scope": "three independent Linux network namespaces; virtual overlay links; no physical OMR claim"}
 
     configurations = {
-        "control": ROOT / "examples/multi-robot-control.json5",
-        "robot-a": ROOT / "examples/multi-robot-a.json5",
-        "robot-b": ROOT / "examples/multi-robot-b.json5",
+        "control": ROOT / "tests/fixtures/multi-robot-control.json5",
+        "robot-a": ROOT / "tests/fixtures/multi-robot-a.json5",
+        "robot-b": ROOT / "tests/fixtures/multi-robot-b.json5",
     }
     data = {name: load(path) for name, path in configurations.items()}
     manifests = {}

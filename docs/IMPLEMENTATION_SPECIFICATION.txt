@@ -202,7 +202,7 @@ default route. Management interfaces are explicitly excluded.
 ros2_ws/src/rmw_multipath_cpp/  independent RMW and checked upstream patches
 control/multipath/              JSON5/Router runtime, OMR boundary, optional viz
 bringup/                        build, enrollment, services, comparison tools
-examples/                       generic, full reference, and multi-robot JSON5
+examples/                       user sample and full reference JSON5
 samples/ic120/                  optional IC120/Nav2 application sample
 tests/                          generic unit and integration/fault tests
 docs/                           current specification, evidence and limitations

@@ -77,7 +77,7 @@ def test_peers_require_an_explicit_role():
 
 
 def test_rules_keep_deny_by_default_and_cannot_mix_with_allow():
-    example = load(ROOT / "examples/minimal.json5")
+    example = load(ROOT / "tests/fixtures/minimal.json5")
     assert example["communication"]["unlisted"] == "deny"
     source = json.loads(json.dumps({k: v for k, v in example.items() if not k.startswith("_")}))
     source["communication"]["unlisted"] = "allow"

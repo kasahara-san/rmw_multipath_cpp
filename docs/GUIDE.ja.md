@@ -269,7 +269,7 @@ flowchart TD
 - **ロボット側に管制 PC のコードを貼る必要はありません。** `sudo ./multipath omr` が SSH 経由で登録します（ロボット側の `./multipath pair join`）。変更前の `node.json5` は `node.json5.before-<時刻>` に残します。
 - ロボットが別の管制 PC に登録済みのときは、移してよいかを確認してから切り替えます。
 - ロボット自身のノードは今までの `ROS_DOMAIN_ID` のまま使えます。回線上のドメイン（`logical_domain`）だけを管制 PC に合わせます。
-- 通信クラスや許可ルールを使う場合は、全 PC の `config/node.json5` に同じ `communication` を書き、`./multipath validate` で検証できます（サンプル: [`examples/control-pc.json5`](../examples/control-pc.json5)、[`examples/robot-pc.json5`](../examples/robot-pc.json5)、複数台: [`examples/README.md`](../examples/README.md)）。
+- 通信クラスや許可ルールを使う場合は、全 PC の `config/node.json5` に同じ `communication` を書き、`./multipath validate` で検証できます（サンプル: [`examples/control-pc.json5`](../examples/control-pc.json5)）。
 
 <details>
 <summary>シェル環境（<code>~/.bashrc</code>）の設定オプション</summary>
@@ -560,7 +560,7 @@ flowchart LR
 
 1. **各ロボット PC** で `./multipath setup` を実行し、役割に `2` と答えます。最後に管制 PC に貼る 1 行が表示されます。
 2. **管制 PC** で `./multipath setup` を実行し、役割に `1` と答えて、各ロボットの 1 行を順に貼ります（`peers` に全台が並びます）。後からの追加は `./multipath pair add <コード>` です。
-3. **ポリシーの統一**: 管制 PC の `communication` は全台共通とし、`rules` の `from` / `to` でロボットごとに書き分けます。各ロボットには自分に関係するルールを含む同じ `communication` を配置します（例: [`examples/multi-robot-control.json5`](../examples/multi-robot-control.json5)）。
+3. **ポリシーの統一**: 管制 PC の `communication` は全台共通とし、`rules` の `from` / `to` でロボットごとに書き分けます。各ロボットには自分に関係するルールを含む同じ `communication` を配置します。
 4. **一括構築**: 管制 PC で `sudo ./multipath omr` を実行し、`peers` の全台を構築します。
 
 ロボットの追加・削除後は `peers` 更新（または `pair add`）のうえ `sudo ./multipath omr` を再実行します。1 台構成から複数台構成へ移行すると、1 台用 MQVPN サーバが停止して機体別サーバへ置き換わります（トンネルが一度張り直されます）。

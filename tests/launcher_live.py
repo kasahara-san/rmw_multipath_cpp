@@ -73,7 +73,7 @@ def main():
         end = time.monotonic() + 3
         while not agent.path.exists() and time.monotonic() < end:
             time.sleep(.01)
-        source = json5.loads((ROOT / "examples/minimal.json5").read_text())
+        source = json5.loads((ROOT / "tests/fixtures/minimal.json5").read_text())
         source["omr"]["control_socket"] = str(agent.path)
         source["zenoh"] = {"local_socket": "auto", "multicast_scouting": False}
         config = temporary / "config.json5"
@@ -137,7 +137,7 @@ def main():
                 omr_apply_requests=len(agent.requests),
                 first_router_id=first_publication["router_id"],
                 second_router_id=second_publication["router_id"],
-                one_user_json5="temporary copy derived from examples/minimal.json5",
+                one_user_json5="temporary copy derived from tests/fixtures/minimal.json5",
                 normal_command="ros2 run rmw_multipath_cpp rmw_zenohd")
         except Exception as error:
             report["error"] = type(error).__name__ + ": " + str(error)

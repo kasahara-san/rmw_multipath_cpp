@@ -18,7 +18,7 @@ cat > "$runtime/cleanup.sh" <<SH
 #!/usr/bin/env bash
 set +e
 python3 $repository/bringup/network-impair.py \
-  --config $repository/examples/performance-evaluation-paths.json \
+  --config $repository/tests/fixtures/performance-evaluation-paths.json \
   --state /run/rmw-long-evaluation-robot-netem/state.json restore >/dev/null 2>&1
 python3 - <<'PY'
 from pathlib import Path

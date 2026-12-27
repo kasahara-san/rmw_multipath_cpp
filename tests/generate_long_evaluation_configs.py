@@ -116,8 +116,8 @@ def direct_configs(directory):
 
 def generate(directory):
     directory.mkdir(parents=True, exist_ok=True)
-    control = normalized_base(ROOT / "examples/letnote-v3-control.json5", "control")
-    robot = normalized_base(ROOT / "examples/letnote-v3-robot.json5", "robot")
+    control = normalized_base(ROOT / "tests/fixtures/letnote-v3-control.json5", "control")
+    robot = normalized_base(ROOT / "tests/fixtures/letnote-v3-robot.json5", "robot")
     variants = [("exp1-mptcp", "mptcp", True, "bag"), ("exp1-mpquic", "mpquic", True, "bag")]
     for mode in ("mptcp", "mpquic", "mixed"):
         for enabled in (False, True): variants.append((f"exp2-{mode}-{'on' if enabled else 'off'}", mode, enabled, "priority"))

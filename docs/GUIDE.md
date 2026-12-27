@@ -269,7 +269,7 @@ Run as the **unprivileged ROS user** (do not use `sudo`). Doing the robot PCs fi
 - **You do not paste the control PC's code on the robots.** `sudo ./multipath omr` registers it over SSH (`./multipath pair join` on the robot). The previous file is kept as `node.json5.before-<time>`.
 - If a robot already belongs to another control PC, you are asked before it is moved.
 - The robot's own nodes keep their `ROS_DOMAIN_ID`; only the domain on the network (`logical_domain`) follows the control PC.
-- To use communication classes and rules, add the same `communication` section to `config/node.json5` on every PC and check it with `./multipath validate` (samples: [`examples/control-pc.json5`](../examples/control-pc.json5), [`examples/robot-pc.json5`](../examples/robot-pc.json5); multi-robot: [`examples/README.md`](../examples/README.md)).
+- To use communication classes and rules, add the same `communication` section to `config/node.json5` on every PC and check it with `./multipath validate` (sample: [`examples/control-pc.json5`](../examples/control-pc.json5)).
 
 <details>
 <summary>Shell environment (<code>~/.bashrc</code>) options</summary>
@@ -558,7 +558,7 @@ flowchart LR
 
 1. **Each robot PC**: run `./multipath setup` and answer `2` for the role. It ends by printing one line for the control PC.
 2. **Control PC**: run `./multipath setup`, answer `1` and paste each robot's line (`peers` then lists all robots). To add one later, run `./multipath pair add <code>`.
-3. **Share policy**: Use one `communication` across all robots on the control PC and separate robots with `from` / `to` in `rules`. Put the matching `communication` (including relevant rules) on each robot (example: [`examples/multi-robot-control.json5`](../examples/multi-robot-control.json5)).
+3. **Share policy**: Use one `communication` across all robots on the control PC and separate robots with `from` / `to` in `rules`. Put the matching `communication` (including relevant rules) on each robot.
 4. **Provision all robots**: Run `sudo ./multipath omr` on the control PC.
 
 After adding or removing a robot, update `peers` (or `pair add`) and rerun `sudo ./multipath omr`. Moving from one robot to several stops the single-robot MQVPN server and replaces it with per-robot servers (reconnecting that robot's tunnel once).

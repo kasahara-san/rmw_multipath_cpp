@@ -5,7 +5,7 @@ from multipath.policy import PolicyError,load,validate
 ROOT=Path(__file__).resolve().parents[1]
 
 
-def policy():return load(ROOT/'examples/generic-loopback.yaml')
+def policy():return load(ROOT/'tests/fixtures/generic-loopback.yaml')
 
 
 def test_mptcp_rejects_implicit_best_effort_relabeling():

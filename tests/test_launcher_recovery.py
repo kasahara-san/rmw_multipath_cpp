@@ -69,7 +69,7 @@ def test_published_path_count_requires_a_fresh_explicit_selection(tmp_path):
 
 
 def test_router_control_socket_is_private_to_router(tmp_path):
-    configuration = load(Path(__file__).parents[1] / "examples/minimal.json5")
+    configuration = load(Path(__file__).parents[1] / "tests/fixtures/minimal.json5")
     manifest = generate(configuration, tmp_path)
     key = "RMW_MULTIPATH_ROUTER_CONTROL_SOCKET"
     assert key not in manifest["environment"]

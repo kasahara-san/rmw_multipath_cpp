@@ -13,15 +13,15 @@ ROOT = Path(__file__).parents[1]
 
 
 def minimal():
-    return load(ROOT / "examples/minimal.json5")
+    return load(ROOT / "tests/fixtures/minimal.json5")
 
 
 def minimal_source():
-    return json5.loads((ROOT / "examples/minimal.json5").read_text())
+    return json5.loads((ROOT / "tests/fixtures/minimal.json5").read_text())
 
 
 def test_all_json5_examples_validate_and_generate(tmp_path):
-    for source in sorted((ROOT / "examples").glob("*.json5")):
+    for source in sorted([*(ROOT / "examples").glob("*.json5"), *(ROOT / "tests/fixtures").glob("*.json5")]):
         data = load(source)
         output = tmp_path / source.stem
         manifest = generate(data, output)
@@ -52,7 +52,7 @@ def test_one_router_contains_local_and_wan_boundaries(tmp_path):
 
 
 def test_omr_application_addresses_are_used_for_host_zenoh_endpoints(tmp_path):
-    data = load(ROOT / "examples/letnote-v3-control.json5")
+    data = load(ROOT / "tests/fixtures/letnote-v3-control.json5")
     manifest = generate(data, tmp_path)
     router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
     tcp = [value for value in router["listen"]["endpoints"] if value.startswith("tcp/")]
@@ -66,7 +66,7 @@ def test_class_tcp_lanes_bound_their_send_buffer(tmp_path):
     # hides the bottleneck from Zenoh's drop congestion control.
     from multipath.router import LANE_SEND_BUFFER
     for name in ("letnote-v3-control.json5", "letnote-v3-robot.json5"):
-        path = ROOT / "examples" / name
+        path = ROOT / "tests/fixtures" / name
         if not path.exists():
             continue
         manifest = generate(load(path), tmp_path / name.split("-")[-1][:5])
@@ -81,7 +81,7 @@ def test_class_tcp_lanes_bound_their_send_buffer(tmp_path):
 
 def test_started_fragmented_message_is_finished_until_the_lease(tmp_path):
     # Dropping a large message partway wastes the fragments already sent.
-    manifest = generate(load(ROOT / "examples/letnote-v3-robot.json5"), tmp_path / "r")
+    manifest = generate(load(ROOT / "tests/fixtures/letnote-v3-robot.json5"), tmp_path / "r")
     router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
     tx = router["transport"]["link"]["tx"]
     assert tx["queue"]["congestion_control"]["drop"]["max_wait_before_drop_fragments"] == tx["lease"] * 1000
@@ -182,7 +182,7 @@ def test_network_qos_matches_upstream_schema_and_acl_keeps_replies(tmp_path):
 
 
 def test_network_qos_uses_only_local_class_metadata(tmp_path):
-    data = load(ROOT / "examples/letnote-v3-control.json5")
+    data = load(ROOT / "tests/fixtures/letnote-v3-control.json5")
     manifest = generate(data, tmp_path)
     router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
     overwrites = [row["overwrite"] for row in router["qos"]["network"]]
@@ -192,7 +192,7 @@ def test_network_qos_uses_only_local_class_metadata(tmp_path):
 
 
 def test_best_effort_class_has_reliable_graph_and_udp_payload_lanes(tmp_path):
-    data = load(ROOT / "examples/letnote-v3-control.json5")
+    data = load(ROOT / "tests/fixtures/letnote-v3-control.json5")
     manifest = generate(data, tmp_path)
     state = [row for row in manifest["wan_links"] if row["class"] == "state"]
     assert {(row["protocol"], row["endpoint"].split("?", 1)[1].split("#", 1)[0])
@@ -200,7 +200,7 @@ def test_best_effort_class_has_reliable_graph_and_udp_payload_lanes(tmp_path):
 
 
 def test_class_router_disables_independent_tx_batch_reservations(tmp_path):
-    manifest = generate(load(ROOT / "examples/letnote-v3-control.json5"), tmp_path)
+    manifest = generate(load(ROOT / "tests/fixtures/letnote-v3-control.json5"), tmp_path)
     router = json.loads(Path(manifest["files"]["router.json5"]).read_text())
     assert router["transport"]["link"]["tx"]["queue"]["batching"]["enabled"] is False
 
@@ -216,8 +216,8 @@ def test_shared_mpquic_is_one_overlay_per_peer_not_one_per_class(tmp_path):
 
 
 def test_pair_runtime_is_symmetric_across_roles():
-    server = load(ROOT / "examples/letnote-v3-control.json5")
-    router = load(ROOT / "examples/letnote-v3-robot.json5")
+    server = load(ROOT / "tests/fixtures/letnote-v3-control.json5")
+    router = load(ROOT / "tests/fixtures/letnote-v3-robot.json5")
     for transport in ("mpquic", "mptcp"):
         left = peer_runtime(server, "letnote-robot", transport)
         right = peer_runtime(router, "letnote-control", transport)
@@ -228,7 +228,7 @@ def test_pair_runtime_is_symmetric_across_roles():
 
 
 def test_action_expands_to_all_five_ros_interfaces():
-    data = load(ROOT / "examples/letnote-v3-control.json5")
+    data = load(ROOT / "tests/fixtures/letnote-v3-control.json5")
     expanded = [r for r in expand_rules(data) if r["name"].startswith("/multipath_test/fibonacci/")]
     assert {r["name"].rsplit("/", 1)[-1] for r in expanded} == {
         "send_goal", "cancel_goal", "get_result", "feedback", "status"
@@ -261,7 +261,7 @@ def test_unknown_and_machine_specific_fields_are_rejected():
 
 
 def test_multi_robot_has_distinct_overlays_and_acl_subjects(tmp_path):
-    data = load(ROOT / "examples/multi-robot-control.json5")
+    data = load(ROOT / "tests/fixtures/multi-robot-control.json5")
     subnets = {peer_runtime(data, peer["id"], "mpquic")["subnet"] for peer in data["peers"]}
     assert len(subnets) == 2
     manifest = generate(data, tmp_path)

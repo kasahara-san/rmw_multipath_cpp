@@ -118,7 +118,7 @@ def main():
     logs = []
     with tempfile.TemporaryDirectory(prefix="rmw-local-p2p-") as temporary:
         temporary = Path(temporary)
-        source = json5.loads((ROOT / "examples/minimal.json5").read_text())
+        source = json5.loads((ROOT / "tests/fixtures/minimal.json5").read_text())
         source["node"]["ros_domain_id"] = 191
         source["node"]["logical_domain"] = 191
         source["communication"]["rules"].append({

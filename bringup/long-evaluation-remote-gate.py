@@ -16,7 +16,7 @@ import sys
 # remote-install replaces the placeholder with the robot checkout path.
 ROOT = "__RMW_MULTIPATH_ROOT__"
 TOOL = ROOT + "/bringup/network-impair.py"
-CONFIG = ROOT + "/examples/performance-evaluation-paths.json"
+CONFIG = ROOT + "/tests/fixtures/performance-evaluation-paths.json"
 STATE = "/run/rmw-long-evaluation-robot-netem/state.json"
 PATHS = {"wifi1", "wifi2", "rajant"}
 

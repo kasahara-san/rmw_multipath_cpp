@@ -50,7 +50,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="rmw-wan-isolation-") as temporary:
         temporary = Path(temporary)
-        source = json5.loads((ROOT / "examples/minimal.json5").read_text())
+        source = json5.loads((ROOT / "tests/fixtures/minimal.json5").read_text())
         source["node"].update(ros_domain_id=196, logical_domain=196)
         source["peers"][0]["transports"] = ["mpquic"]
         source["omr"]["transports"]["mptcp"]["enabled"] = False
