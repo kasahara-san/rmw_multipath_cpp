@@ -62,7 +62,7 @@ rmw_zenohでも、アクセス制御や優先度は[設定ファイル](https://
 
 </details>
 
-**1.** すべてのPC：入れる（管制PCかどうかを聞かれたら、管制PCでだけ`y`）
+**1.** 各ロボットPC：入れる（役割は`2`、名前はEnter）。最後に、管制PCに貼る1行が表示される
 
 ```sh
 sudo apt install -y git
@@ -71,16 +71,17 @@ cd rmw_multipath_cpp
 ./multipath setup
 ```
 
-**2.** すべてのPC：最後に表示されたコードを、管制PCとロボットPCで互いに登録する
+**2.** 管制PC：同じコマンドで入れ（役割は`1`）、ロボットごとに表示された1行を貼る。空行で終えて`Y`と答えると、全ロボットまで一括で構築する（初回は約15分。各ロボットのSSHと`sudo`のパスワードを聞かれる）
 
-```sh
-./multipath pair add <CODE>
+```text
+> ./multipath pair add rmwmp1-...     ← ロボット1台につき1行
+>                                     ← 空行で終了
+Set up this PC and these robots now ...? [Y/n]
 ```
 
-**3.** 管制PC：全ロボットまで一括で構築し、確認する（初回は約15分）
+**3.** 管制PC：つながったか確認する
 
 ```sh
-sudo ./multipath omr
 ./multipath verify
 ```
 
@@ -99,7 +100,9 @@ ros2 topic echo /chatter          # 管制PC
 
 | 症状 | 対処 |
 |---|---|
-| `pair add`で名前の重複を指摘された | 片方のPCで`./multipath init --force --id <別名>`、`./multipath pair code`の順に実行し、ペアリングし直す |
+| ロボットを後から追加したい | そのロボットで`./multipath setup`を実行し、表示された1行を管制PCで実行してから`sudo ./multipath omr` |
+| ロボットの1行をもう一度見たい | ロボットPCで`./multipath pair code` |
+| 名前の重複を指摘された | ロボットPCで`./multipath init --force --role router --id <別名>`、`./multipath pair code`の順に実行し、新しいコードを管制PCに貼る |
 | 一部のロボットで`omr`が失敗した | 表示された問題を直し、`sudo ./multipath omr`を再実行する（何度実行しても安全） |
 | ロボットにSSHで届かない | [手動で構築する](docs/GUIDE.ja.md#step-3-omr-の構築管制-pc-のみ初回) |
 | ルールを書いた後に`verify`が失敗する | 試験用の`/multipath_test/*`がルールで遮断されるため、`rules`を外して実行する |

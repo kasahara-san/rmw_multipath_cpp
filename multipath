@@ -11,14 +11,18 @@ usage() {
 usage: ./multipath COMMAND [ARGS]
 
 Getting started (each PC):
-  setup [--overlay WS]... [--no-shell] [INIT OPTIONS]
-                                  build, create the node file, start the Router
-                                  service and make new terminals use this RMW
-                                  (~/.bashrc; --overlay adds e.g. the workspace
-                                  of ros_tcp_endpoint)
-  pair code                       print this PC's pairing code
-  pair add CODE                   add the other PC from its pairing code
-  sudo ./multipath omr            control PC only, after pairing: set up
+  setup [--role server|router] [--id NAME] [--domain N]
+        [--overlay WS]... [--no-shell]
+                                  ask what this PC is, build, create the node
+                                  file, start the Router service and make new
+                                  terminals use this RMW (~/.bashrc; --overlay
+                                  adds e.g. the workspace of ros_tcp_endpoint).
+                                  A robot PC prints one line to paste on the
+                                  control PC; the control PC asks for them.
+                                  Options answer the questions beforehand
+  pair add CODE                   control PC: add one more robot (the line its
+                                  setup printed; also ./multipath pair code)
+  sudo ./multipath omr            control PC only, after adding robots: set up
                                   OpenMPTCProuter here and on every paired robot
                                   (over SSH) and enroll the network service.
                                   Rerun it after changing node.json5
@@ -32,6 +36,10 @@ Other commands:
   install                         build the RMW in the local workspace
   init [--id ID] [--role ROLE]    (re)create config/node.json5 in this repository
   start [CONFIG]                  run the Router in the foreground
+  pair code                       print this PC's line for the control PC again
+  pair ask                        control PC: paste several robot codes
+  pair join CODE                  robot PC: register its control PC (`omr` does
+                                  it over SSH; by hand only without SSH)
   stop                            stop the Router owned by this user
   status [CONFIG]                 show Router and network backend status
   validate [CONFIG]               validate a node configuration
@@ -118,40 +126,54 @@ case "$command" in
     done
     set -- "${init_args[@]}"
     ensure_packages "$(written_role)"
+    # Ask first, so that the long build needs nobody at the keyboard.
+    if ! launcher validate >/dev/null 2>&1; then
+      launcher configure "$@"
+    elif [[ $# -gt 0 ]]; then
+      echo "note: config/node.json5 already exists, so these options were not used: $*"
+      echo '  to start over: ./multipath init --force [--role ROLE] [--id NAME]'
+    fi
+    role=$(written_role)
+    [[ -z $role ]] || ensure_packages "$role"
     # Build on the first run, and again after `git pull` changed the sources.
     if ! /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
 from multipath.provision import build_stale
 sys.exit(1 if build_stale() else 0)' "$project/control"; then
       bash "$project/bringup/install.sh"
     fi
-    if ! launcher validate >/dev/null 2>&1; then
-      # The control PC is the one fact pairing cannot guess with several
-      # robots, so ask once (a terminal only; --role still works).
-      if [[ -t 0 && " $* " != *" --role "* ]]; then
-        read -r -p 'Is this the control PC (operator side, serves the robots)? [y/N] ' answer
-        [[ ${answer,,} == y* ]] && set -- "$@" --role server
-      fi
-      launcher init "$@"
-    fi
-    role=$(written_role)
-    [[ -z $role ]] || ensure_packages "$role"
     bash "$project/bringup/install-router-user-service.sh"
     systemctl --user restart rmw-multipath-router.service
     if $shell; then
       bash "$project/bringup/install-shell-env.sh" "${shell_args[@]}"
     fi
-    cat <<EOF
+    echo
+    echo 'The Router runs as a user service and starts at every login.'
+    if [[ $role != server ]]; then
+      cat <<EOF
+Paste this line on the control PC (into its ./multipath setup, or as a command):
 
-The Router runs as a user service and starts at every login.
-To connect PCs (one control PC, one or more robots):
-  ./multipath pair code          # show this PC's code
-  ./multipath pair add CODE      # paste the other PC's code (control PC: each robot's)
-Then, on the control PC only:
-  sudo ./multipath omr           # sets up OpenMPTCProuter here and on every robot
+  ./multipath pair add $(launcher pair code)
 
-This PC's pairing code:
+Nothing more to do on this PC: the control PC sets it up over SSH.
 EOF
-    launcher pair code
+      exit 0
+    fi
+    if [[ -t 0 ]]; then
+      echo
+      if launcher pair ask; then
+        systemctl --user restart rmw-multipath-router.service
+        read -r -p 'Set up this PC and these robots now (uses sudo; about 15 minutes the first time)? [Y/n] ' answer || answer=n
+        if [[ -z $answer || ${answer,,} == y* ]]; then
+          exec sudo "$project/multipath" omr
+        fi
+      fi
+    fi
+    cat <<EOF
+Next, on this PC:
+  ./multipath pair add CODE      # once per robot: the line its setup printed
+  sudo ./multipath omr           # sets up this PC and every robot
+  ./multipath verify             # checks every robot
+EOF
     ;;
   init)
     exec env PYTHONPATH="$project/control${PYTHONPATH:+:$PYTHONPATH}" \
@@ -159,14 +181,18 @@ EOF
     ;;
   pair)
     sub=${1:-}
-    [[ $sub == code || $sub == add ]] || { echo 'usage: ./multipath pair code | pair add CODE' >&2; exit 2; }
+    [[ $sub == code || $sub == add || $sub == ask || $sub == join ]] || {
+      echo 'usage: ./multipath pair code | pair add CODE | pair ask | pair join CODE' >&2; exit 2; }
     launcher pair "$@"
-    # Pairing decides the role: install what that role needs (the robot's
-    # SSH server lets the control PC run `sudo ./multipath omr` there).
+    # Pairing can decide the role: install what that role needs.  (`pair join`
+    # is followed by omr-router, which does this and restarts the Router.)
     [[ $sub != add ]] || ensure_packages "$(written_role)"
-    if [[ $sub == add ]] && systemctl --user is-enabled rmw-multipath-router.service >/dev/null 2>&1; then
+    if [[ $sub == add || $sub == ask ]] && systemctl --user is-enabled rmw-multipath-router.service >/dev/null 2>&1; then
       systemctl --user restart rmw-multipath-router.service
       echo 'Router restarted with the new peer.'
+    fi
+    if [[ $sub == add || $sub == ask ]] && [[ $(written_role) == server ]]; then
+      echo 'After the last robot: sudo ./multipath omr'
     fi
     ;;
   shell)

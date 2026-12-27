@@ -46,6 +46,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'control'))
 from multipath.config import (ConfigError, ROUTER_APPLICATION_ADDRESS, SERVER_APPLICATION_ADDRESS,
                               find_config, load, peer_runtime)  # noqa: E402
+from multipath.onboarding import pairing_code  # noqa: E402
 from multipath import provision as p  # noqa: E402
 from multipath.provision import write, run, ensure  # noqa: E402
 
@@ -238,8 +239,9 @@ def bundle(robot_id, control_id, robot_peer_id, control_peer_id):
     return data.getvalue()
 
 
-def deliver(peer, payload):
-    """Copy the bundle to the robot and run `sudo ./multipath omr-router` there.
+def deliver(peer, payload, code):
+    """Copy the bundle to the robot, register this control PC there (CODE is its
+    pairing code) and run `sudo ./multipath omr-router`.
 
     SSH runs as the user who ran sudo here, with their keys and known hosts;
     one connection is shared, so a password (if any) is asked once, and the
@@ -256,7 +258,9 @@ def deliver(peer, payload):
         os.chown(manual, user.pw_uid, user.pw_gid)
         print(f'! {peer["id"]}: {reason}.\n'
               f'  Copy {manual} to the robot as ~/.cache/rmw_multipath/omr-bundle.tar (mode 0600),\n'
-              f'  then run there: sudo ./multipath omr-router')
+              f'  then run there:\n'
+              f'    ./multipath pair join {code}\n'
+              f'    sudo ./multipath omr-router')
         return False
     if not ssh:
         return keep_for_manual_copy('node.json5 has no peers[].ssh (pair again with a current code)')
@@ -275,17 +279,20 @@ def deliver(peer, payload):
         if copy.returncode:
             return keep_for_manual_copy(
                 f'SSH to {destination} failed. Check that the robot is on and reachable at '
-                f'{ssh["host"]}, that it runs an SSH server (`./multipath pair add` on the robot '
+                f'{ssh["host"]}, that it runs an SSH server (`./multipath setup` on the robot '
                 f'installs openssh-server), and that peers[].ssh in node.json5 names its user and '
                 f'management address')
         repository = ssh.get('repository', '~/rmw_multipath_cpp')
         quoted = shlex.quote(repository)
         remote = (f'cd {quoted} 2>/dev/null || {{ echo "ERROR: no repository at {repository} on the robot;'
                   f' clone it there or fix peers[].ssh.repository on the control PC" >&2; exit 64; }}; '
+                  f'./multipath pair join {shlex.quote(code)} --as {shlex.quote(peer["id"])} || {{ '
+                  f'echo "ERROR: the robot was not registered (see above). If it printed only the usage text, its'
+                  f' repository is older: run git pull and ./multipath setup there" >&2; exit 66; }}; '
                   f'sudo -v || {{ echo "ERROR: {ssh["user"]} cannot use sudo on the robot;'
                   f' add it to the sudo group (sudo usermod -aG sudo {ssh["user"]})" >&2; exit 65; }}; '
                   f'sudo ./multipath omr-router')
-        print(f'== {peer["id"]}: running `sudo ./multipath omr-router` there '
+        print(f'== {peer["id"]}: registering this control PC and running `sudo ./multipath omr-router` there '
               f'(the robot may ask for its sudo password)', flush=True)
         result = p.as_user(['ssh', '-t', *options, destination, remote])
         if result.returncode:
@@ -356,6 +363,8 @@ def main():
                                      prog='multipath omr')
     parser.add_argument('--local', action='store_true',
                         help='apply this PC only; do not contact the robots (used when node.json5 is saved)')
+    parser.add_argument('--yes', action='store_true',
+                        help='stop services left by an earlier role of this PC without asking')
     arguments = parser.parse_args()
     if os.geteuid():
         raise SystemExit('run with sudo: sudo ./multipath omr')
@@ -386,6 +395,7 @@ def main():
     uplink = management[0] if management else None
     if not uplink:
         raise SystemExit('node.json5 omr.management_interfaces is empty: list the NIC with Internet access')
+    p.retire_leftovers(data, arguments.yes)
     p.ensure_packages('server')
     p.ensure_data_nics(interfaces)
 
@@ -580,7 +590,8 @@ def main():
                  for robot, ok in done.items() if not ok]
     else:
         print('== 4/4 OMR Router on each robot', flush=True)
-        done = {peer['id']: deliver(peer, bundles[peer['id']]) for peer in peers}
+        code = pairing_code(str(config))
+        done = {peer['id']: deliver(peer, bundles[peer['id']], code) for peer in peers}
         delivered.update({robot: digests[robot] for robot, ok in done.items() if ok})
         write(delivered_file, delivered)
         notes = [f'{robot}: not set up yet; see the messages above, then rerun `sudo ./multipath omr`'

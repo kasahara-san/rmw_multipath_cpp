@@ -62,7 +62,7 @@ rmw_zenoh can also do access control and priorities if you add them to its [conf
 
 </details>
 
-**1.** Every PC: install (when asked if this is the control PC, answer `y` only there)
+**1.** Each robot PC: install (answer `2` for the role and press Enter for the name). It ends by printing one line for the control PC
 
 ```sh
 sudo apt install -y git
@@ -71,16 +71,17 @@ cd rmw_multipath_cpp
 ./multipath setup
 ```
 
-**2.** Every PC: setup ends by printing a code. Add each robot's code on the control PC, and the control PC's code on each robot
+**2.** Control PC: install with the same commands (answer `1`), then paste the line from each robot. Finish with an empty line and answer `Y` to build the network, robots included (about 15 minutes the first time; it asks for each robot's SSH and `sudo` passwords)
 
-```sh
-./multipath pair add <CODE>
+```text
+> ./multipath pair add rmwmp1-...     <- one line per robot
+>                                     <- empty line: done
+Set up this PC and these robots now ...? [Y/n]
 ```
 
-**3.** Control PC: build the network, robots included, and check it (about 15 minutes the first time)
+**3.** Control PC: check the connection
 
 ```sh
-sudo ./multipath omr
 ./multipath verify
 ```
 
@@ -99,7 +100,9 @@ Start with `./multipath status`, which shows the Router, the links and whether y
 
 | Symptom | What to do |
 |---|---|
-| `pair add` says two PCs share a name | On one of them, run `./multipath init --force --id <NAME>`, then `./multipath pair code`, and pair again |
+| You want to add a robot later | Run `./multipath setup` on it, run the line it prints on the control PC, then `sudo ./multipath omr` |
+| You need a robot's line again | Run `./multipath pair code` on the robot |
+| Two PCs share a name | On the robot, run `./multipath init --force --role router --id <NAME>`, then `./multipath pair code`, and paste the new code on the control PC |
 | `omr` failed for one robot | Fix the reported problem and run `sudo ./multipath omr` again. It is safe to repeat |
 | `omr` cannot reach a robot over SSH | [Install it by hand](docs/GUIDE.md#step-3-build-omr-control-pc-only-once) |
 | `verify` fails after you added rules | It uses `/multipath_test/*`, which your rules block. Run it with `rules` removed |

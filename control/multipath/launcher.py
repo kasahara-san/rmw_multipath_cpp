@@ -896,8 +896,24 @@ def _onboarding(arguments):
                                  force=arguments.force)
         print(json.dumps(result, indent=2))
         return 0
+    if arguments.command == "configure":
+        management = [] if arguments.no_management else arguments.management
+        result = onboarding.configure(role=arguments.role, node_id=arguments.id, domain=arguments.domain,
+                                      management=management, force=arguments.force,
+                                      interactive=sys.stdin.isatty())
+        print(f"wrote {result['config']} (this PC is {result['node_id']})")
+        return 0
     if arguments.pair_command == "code":
         print(onboarding.pairing_code(arguments.config))
+        return 0
+    if arguments.pair_command == "ask":
+        # Exit status 3: nothing was added (the caller has nothing to restart).
+        return 0 if onboarding.ask_robots(arguments.config) else 3
+    if arguments.pair_command == "join":
+        result = onboarding.join_control(arguments.code, arguments.expected, arguments.config,
+                                         arguments.replace, sys.stdin.isatty())
+        print(f"registered control PC {result['peer']} (previous node.json5: {result['backup']})"
+              if result["changed"] else f"= already registered with control PC {result['peer']}")
         return 0
     print(json.dumps(onboarding.add_peer(arguments.code, arguments.config), indent=2))
     return 0
@@ -924,6 +940,17 @@ def main(argv=None):
     init.add_argument("--no-management", action="store_true",
                       help="also use the default-route interface for ROS data")
     init.add_argument("--force", action="store_true")
+    configure = commands.add_parser("configure", help="write the node file, asking what only you "
+                                    "can decide (used by `multipath setup`)")
+    configure.add_argument("--role", choices=("server", "router"),
+                           help="server: control PC, router: robot PC")
+    configure.add_argument("--id", help="node id (default: host name and four digits of this PC)")
+    configure.add_argument("--domain", type=int, help="ROS_DOMAIN_ID (default: the current one)")
+    configure.add_argument("--management", action="append",
+                           help="interface reserved for SSH/Internet (default: default-route interface)")
+    configure.add_argument("--no-management", action="store_true",
+                           help="also use the default-route interface for ROS data")
+    configure.add_argument("--force", action="store_true")
     pair = commands.add_parser("pair", help="exchange pairing codes between two PCs")
     pair_commands = pair.add_subparsers(dest="pair_command", required=True)
     code = pair_commands.add_parser("code", help="print this PC's pairing code")
@@ -931,10 +958,21 @@ def main(argv=None):
     add = pair_commands.add_parser("add", help="add the other PC from its pairing code")
     add.add_argument("code")
     add.add_argument("--config")
+    ask = pair_commands.add_parser("ask", help="control PC: paste robot codes one after another")
+    ask.add_argument("--config")
+    join = pair_commands.add_parser("join", help="robot: register the control PC "
+                                    "(run over SSH by `multipath omr`)")
+    join.add_argument("code")
+    join.add_argument("--as", dest="expected", help="the name the control PC knows this robot by")
+    join.add_argument("--replace", action="store_true", help="leave another control PC without asking")
+    join.add_argument("--config")
     arguments = parser.parse_args(argv)
-    if arguments.command in {"init", "pair"}:
+    if arguments.command in {"init", "configure", "pair"}:
         try:
             return _onboarding(arguments)
+        except (EOFError, KeyboardInterrupt):
+            print("\nrmw-multipath: stopped; nothing more was written", file=sys.stderr)
+            return 130
         except (ConfigError, OSError, ValueError) as error:
             print(f"rmw-multipath: {error}", file=sys.stderr)
             return 2

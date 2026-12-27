@@ -1,0 +1,265 @@
+"""Setup asks only what a person must decide; only the control PC needs codes."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+
+import json5
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'control'))
+from multipath import launcher, onboarding, provision as p
+from multipath.config import ConfigError, load
+
+COMMUNICATION = {'classes': {'default': {'priority': 3, 'reliability': 'reliable', 'transport': 'mptcp'}}}
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch, tmp_path):
+    monkeypatch.delenv('RMW_MULTIPATH_CONFIG_FILE', raising=False)
+    monkeypatch.delenv('RMW_MULTIPATH_AUTO_APPLY', raising=False)
+    monkeypatch.setenv('ROS_DOMAIN_ID', '10')
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path/'xdg'))
+    monkeypatch.setenv('RMW_MULTIPATH_REPOSITORY', str(tmp_path/'repository'))
+    monkeypatch.setattr(onboarding, 'default_route_interfaces', lambda: ['wlp1'])
+    monkeypatch.setattr(onboarding, 'connected_interfaces', lambda: ['eno1', 'wlp1'])
+    monkeypatch.setattr(onboarding, 'interface_addresses',
+                        lambda names: ['192.168.11.40'] if 'wlp1' in names else [])
+
+
+def answers(monkeypatch, *values):
+    pending = list(values)
+    def reply(prompt=''):
+        if not pending:
+            raise EOFError
+        return pending.pop(0)
+    monkeypatch.setattr('builtins.input', reply)
+    return pending
+
+
+def pc(tmp_path, name, **options):
+    path = tmp_path/f'{name}.json5'
+    onboarding.configure(node_id=name, output=str(path), **options)
+    return path
+
+
+def source(path):
+    return json5.loads(path.read_text())
+
+
+def test_a_robot_is_asked_its_role_and_name_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(onboarding, 'suggested_node_id', lambda: 'common-a3f2')
+    left = answers(monkeypatch, '3', '2', 'Bad Name', '')
+    path = tmp_path/'node.json5'
+    onboarding.configure(interactive=True, output=str(path))
+    assert left == []
+    assert source(path)['node'] == {'id': 'common-a3f2', 'role': 'router', 'ros_domain_id': 10}
+    assert source(path)['omr'] == {'interfaces': 'auto', 'management_interfaces': ['wlp1']}
+
+
+def test_the_control_pc_is_asked_its_domain(monkeypatch, tmp_path):
+    left = answers(monkeypatch, '1', 'x', '999', '42')
+    path = tmp_path/'node.json5'
+    onboarding.configure(interactive=True, output=str(path))
+    assert left == [] and load(path)['node']['role'] == 'server'
+    assert load(path)['node']['logical_domain'] == 42
+
+
+def test_options_and_scripts_are_not_asked(monkeypatch, tmp_path):
+    answers(monkeypatch)                         # any question raises EOFError
+    onboarding.configure(role='router', node_id='r1', interactive=True, output=str(tmp_path/'a.json5'))
+    onboarding.configure(role='server', output=str(tmp_path/'b.json5'))
+    assert load(tmp_path/'b.json5')['node']['ros_domain_id'] == 10
+
+
+def test_an_existing_file_is_never_replaced_silently(tmp_path):
+    path = pc(tmp_path, 'control', role='server')
+    with pytest.raises(ConfigError, match='already exists'):
+        onboarding.configure(role='router', output=str(path))
+
+
+def test_pcs_with_one_host_name_get_different_names(monkeypatch, tmp_path):
+    monkeypatch.setattr(onboarding, 'default_node_id', lambda: 'a-very-long-host-name-of-a-robot')
+    names = set()
+    machine = tmp_path/'machine-id'
+    machine.write_text('same image\n')
+    for number in range(2):
+        net = tmp_path/f'net{number}'
+        (net/'eno1/device').mkdir(parents=True)
+        (net/'eno1/address').write_text(f'02:00:00:00:00:0{number}\n')
+        names.add(onboarding.suggested_node_id(net, machine))
+        assert onboarding.suggested_node_id(net, machine) in names        # stable
+    assert len(names) == 2
+    # "<robot>-<control PC>" names a systemd service of at most 63 characters.
+    assert all(len(name) <= 31 for name in names)
+
+
+def test_the_control_pc_takes_whole_lines_and_reports_mistakes(monkeypatch, tmp_path, capsys):
+    control = pc(tmp_path, 'control', role='server')
+    lines = [f'  ./multipath pair add {onboarding.pairing_code(str(pc(tmp_path, name, role="router")))}  '
+             for name in ('robot-a', 'robot-b')]
+    left = answers(monkeypatch, lines[0], 'nonsense', lines[1].split()[-1], '', 'unread')
+    assert onboarding.ask_robots(str(control)) == 2
+    assert left == ['unread']
+    assert [peer['id'] for peer in load(control)['peers']] == ['robot-a', 'robot-b']
+    assert source(control)['peers'][0]['ssh']['host'] == '192.168.11.40'
+    shown = capsys.readouterr().out
+    assert 'added robot-a' in shown and 'not added: not an rmw_multipath pairing code' in shown
+
+
+def test_a_code_that_reuses_a_name_from_another_address_is_pointed_out(monkeypatch, tmp_path):
+    control = pc(tmp_path, 'control', role='server')
+    robot = pc(tmp_path, 'robot', role='router')
+    assert not onboarding.add_peer(onboarding.pairing_code(str(robot)), str(control))['updated']
+    monkeypatch.setattr(onboarding, 'interface_addresses', lambda names: ['192.168.11.77'])
+    result = onboarding.add_peer(onboarding.pairing_code(str(robot)), str(control))
+    assert 'it was at 192.168.11.40' in onboarding.describe(result)
+
+
+def test_a_robot_joins_without_anyone_pasting_there(monkeypatch, tmp_path):
+    control = pc(tmp_path, 'control', role='server', domain=42)
+    robot = pc(tmp_path, 'robot', role='router')
+    code = onboarding.pairing_code(str(control))
+    assert onboarding.join_control(code, 'robot', str(robot))['changed']
+    data = load(robot)
+    assert [peer['id'] for peer in data['peers']] == ['control'] and data['node']['role'] == 'router'
+    # Its own nodes keep domain 10; on the network it is the control PC's 42.
+    assert (data['node']['ros_domain_id'], data['node']['logical_domain']) == (10, 42)
+    # A rerun of `multipath omr` leaves the file (and hand edits) alone ...
+    edited = source(robot); edited['communication'] = COMMUNICATION
+    robot.write_text(json.dumps(edited)); before = robot.read_text()
+    assert not onboarding.join_control(code, 'robot', str(robot))['changed']
+    assert robot.read_text() == before
+    # ... until the control PC's domain changes.
+    edited = source(control); edited['node']['ros_domain_id'] = 7; control.write_text(json.dumps(edited))
+    assert onboarding.join_control(onboarding.pairing_code(str(control)), 'robot', str(robot))['changed']
+    assert load(robot)['node']['logical_domain'] == 7
+    assert source(robot)['communication'] == COMMUNICATION
+
+
+def test_a_robot_is_not_taken_from_another_control_pc_silently(monkeypatch, tmp_path):
+    first, second = (pc(tmp_path, name, role='server') for name in ('first', 'second'))
+    robot = pc(tmp_path, 'robot', role='router')
+    onboarding.join_control(onboarding.pairing_code(str(first)), 'robot', str(robot))
+    before, code = robot.read_text(), onboarding.pairing_code(str(second))
+    with pytest.raises(ConfigError, match="belongs to control PC 'first'"):
+        onboarding.join_control(code, 'robot', str(robot))
+    answers(monkeypatch, '')
+    with pytest.raises(ConfigError, match='left with first'):
+        onboarding.join_control(code, 'robot', str(robot), interactive=True)
+    assert robot.read_text() == before
+    answers(monkeypatch, 'y')
+    result = onboarding.join_control(code, 'robot', str(robot), interactive=True)
+    assert [peer['id'] for peer in load(robot)['peers']] == ['second']
+    assert Path(result['backup']).read_text() == before
+
+
+def test_join_refuses_the_wrong_pc(tmp_path):
+    control, robot = pc(tmp_path, 'control', role='server'), pc(tmp_path, 'robot', role='router')
+    code = onboarding.pairing_code(str(control))
+    with pytest.raises(ConfigError, match="now named 'robot'"):
+        onboarding.join_control(code, 'old-name', str(robot))
+    with pytest.raises(ConfigError, match='set up as a control PC'):
+        onboarding.join_control(code, 'other', str(pc(tmp_path, 'other', role='server')))
+    with pytest.raises(ConfigError, match="not a control PC's code"):
+        onboarding.join_control(onboarding.pairing_code(str(robot)), 'robot', str(robot))
+
+
+def server_module():
+    spec = importlib.util.spec_from_file_location('provision_server', ROOT/'bringup/provision-omr-server.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize('joined', [True, False])
+def test_omr_registers_itself_on_the_robot_before_root_work(monkeypatch, tmp_path, joined):
+    """Run the command that `omr` sends over SSH against a stand-in repository."""
+    module = server_module()
+    repository, programs, log = tmp_path/'robot repo', tmp_path/'bin', tmp_path/'log'
+    repository.mkdir(); programs.mkdir()
+    (repository/'multipath').write_text(
+        f'#!/bin/sh\necho "$@" >> {log}\n[ "$2" != join ] || exit {0 if joined else 2}\n')
+    (programs/'sudo').write_text(f'#!/bin/sh\n[ "$1" = -v ] || {{ echo sudo >> {log}; exec "$@"; }}\n')
+    for program in (repository/'multipath', programs/'sudo'):
+        program.chmod(0o755)
+    def ssh(argv, input=None, **kwargs):
+        if '-t' in argv:
+            return subprocess.run(['bash', '-c', argv[-1]], capture_output=True, text=True,
+                                  env=dict(os.environ, PATH=f'{programs}:{os.environ["PATH"]}'))
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(module.p, 'as_user', ssh)
+    monkeypatch.setattr(module.p, 'invoking_user', lambda: pwd.getpwuid(os.getuid()))
+    peer = {'id': 'robot', 'ssh': {'user': 'ros', 'host': '192.0.2.1', 'repository': str(repository)}}
+    assert module.deliver(peer, b'bundle', 'rmwmp1-abc') is joined
+    lines = log.read_text().splitlines()
+    assert lines[0] == 'pair join rmwmp1-abc --as robot'
+    assert lines[1:] == (['sudo', 'omr-router'] if joined else [])
+
+
+class Units:
+    """systemctl with a fixed set of running units."""
+    def __init__(self, *running):
+        self.running, self.calls = running, []
+
+    def __call__(self, argv, **kwargs):
+        import fnmatch
+        self.calls.append([str(a) for a in argv])
+        patterns = [a for a in argv if str(a).endswith('.service')]
+        rows = [u for u in self.running if any(fnmatch.fnmatch(u, pattern) for pattern in patterns)]
+        return subprocess.CompletedProcess(argv, 0, ''.join(f'{u} loaded active\n' for u in rows), '')
+
+    def changes(self):
+        return [c for c in self.calls if c[1] in ('stop', 'disable')]
+
+
+ROBOT_UNITS = ('multipath-omr-links.service', 'rmw-multipath-omr-router.service',
+               'multipath-backend-robot2-old-control.service')
+CONTROL = {'node': {'id': 'control', 'role': 'server'}, 'peers': [{'id': 'robot'}]}
+
+
+def test_a_role_change_stops_the_earlier_role_after_asking(monkeypatch):
+    units = Units(*ROBOT_UNITS, 'multipath-backend-control-robot.service', 'multipath-addresses.service')
+    monkeypatch.setattr(p.subprocess, 'run', units)
+    monkeypatch.setattr(p.sys.stdin, 'isatty', lambda: True, raising=False)
+    answers(monkeypatch, 'n')
+    with pytest.raises(SystemExit, match='nothing was changed'):
+        p.retire_leftovers(CONTROL)
+    assert units.changes() == []
+    answers(monkeypatch, '')
+    p.retire_leftovers(CONTROL)
+    assert units.changes() == [['systemctl', 'stop', 'multipath-peer-network.service'],
+                               ['systemctl', 'disable', '--now', *ROBOT_UNITS]]
+
+
+def test_without_a_terminal_nothing_is_stopped(monkeypatch):
+    monkeypatch.setattr(p.sys.stdin, 'isatty', lambda: False, raising=False)
+    units = Units(*ROBOT_UNITS)
+    monkeypatch.setattr(p.subprocess, 'run', units)
+    with pytest.raises(SystemExit, match='--yes'):
+        p.retire_leftovers(CONTROL)
+    # An old pairing alone does not block, as before.
+    units.running = ROBOT_UNITS[2:]
+    p.retire_leftovers(CONTROL)
+    assert units.changes() == []
+    p.retire_leftovers(CONTROL, assume_yes=True)
+    assert units.changes() == [['systemctl', 'disable', '--now', ROBOT_UNITS[2]]]
+
+
+def test_a_clean_pc_is_not_asked(monkeypatch):
+    units = Units('multipath-backend-control-robot.service', 'multipath-server-l2.service')
+    monkeypatch.setattr(p.subprocess, 'run', units)
+    answers(monkeypatch)
+    p.retire_leftovers(CONTROL)
+    assert units.changes() == []
+
+
+def test_closing_the_terminal_during_a_question_is_not_a_crash(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(launcher.sys.stdin, 'isatty', lambda: True, raising=False)
+    answers(monkeypatch)
+    assert launcher.main(['configure']) == 130
+    assert not (tmp_path/'repository/config/node.json5').exists()

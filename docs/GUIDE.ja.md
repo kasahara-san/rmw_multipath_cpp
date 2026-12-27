@@ -195,10 +195,10 @@ flowchart LR
 flowchart TD
   S1["Step 1. 全 PC で事前準備<br/>ROS 2 Humble 導入・NIC 接続・リポジトリ clone"]
 
-  S1 --> R2["ロボット PC（各台・一般ユーザ）<br/>./multipath setup<br/>./multipath pair code"]
-  S1 --> C2["管制 PC（一般ユーザ）<br/>./multipath setup --role server<br/>./multipath pair code"]
+  S1 --> R2["ロボット PC（各台・一般ユーザ）<br/>./multipath setup"]
+  S1 --> C2["管制 PC（一般ユーザ）<br/>./multipath setup"]
 
-  R2 <-->|"コードを交換して<br/>./multipath pair add CODE"| C2
+  R2 -->|"表示された 1 行を<br/>管制 PC に貼る"| C2
 
   R2 --> R2B["ロボット PC（任意）<br/>node.json5 に communication を記述"]
   C2 --> C2B["管制 PC（任意）<br/>node.json5 に同じ communication を記述"]
@@ -248,24 +248,28 @@ flowchart TD
 
 ### Step 2. ビルドとペアリング（全 PC）
 
-すべての PC で **ROS を使う一般ユーザ** として実行します（`sudo` は付けません）。
+**ROS を使う一般ユーザ** として実行します（`sudo` は付けません）。先に各ロボット PC、最後に管制 PC の順が簡単です。
 
 ```bash
-# 1) ビルド、config/node.json5 作成、Router 起動、~/.bashrc 設定
-./multipath setup                # 管制 PC は `--role server` を付けると確実
-
-# 2) この PC のペアリング用コードを表示
-./multipath pair code
-
-# 3) 相手の PC のコードを登録（管制 PC・ロボット PC の順番不問）
-./multipath pair add <相手PCのCODE>
+./multipath setup
 ```
 
-**ペアリング時のポイント：**
-- **管制 PC** では各ロボットのコードを、**各ロボット PC** では管制 PC のコードを `pair add` します。
-- 対話端末で `setup` を実行すると「管制 PC かどうか」を尋ねられます。管制 PC では `yes` と答えるか `--role server` を指定してください（複数台接続時に重要）。
-- 2 台の PC でホスト名が重複している場合、`pair add` が停止して案内を出します。片方で `./multipath init --force --id <別名>` を実行してから `pair code` を再発行してペアリングしてください。
-- 通信クラスや許可ルールを最初から使いたい場合は、この段階で全 PC の `config/node.json5` に同じ `communication` を書き、`./multipath validate` で検証できます（サンプル: [`examples/control-pc.json5`](../examples/control-pc.json5)、[`examples/robot-pc.json5`](../examples/robot-pc.json5)、複数台: [`examples/README.md`](../examples/README.md)）。
+`setup` は人が決めることだけを最初に尋ね、残りは自動で決めて `config/node.json5` に書きます。その後のビルド中は操作不要です。
+
+| 質問 | 尋ねる PC | 既定値（Enter） | 事前に指定するオプション |
+|---|---|---|---|
+| 役割（`1` 管制 / `2` ロボット） | 全 PC | なし | `--role server` / `--role router` |
+| 名前（`node.id`） | ロボット PC | ホスト名 + この PC 固有の 4 桁 | `--id <名前>` |
+| `ROS_DOMAIN_ID` | 管制 PC | 現在の値 | `--domain <番号>` |
+| ロボットのコード | 管制 PC（台数分、空行で終了） | なし | 後から `./multipath pair add <CODE>` |
+
+**ペアリングの仕組み：**
+- ロボット PC の `setup` は最後に `./multipath pair add rmwmp1-…` という 1 行を表示します。これを管制 PC に貼ります（`setup` の入力欄でも、コマンドとしてでも可）。再表示は `./multipath pair code` です。
+- コードには名前・SSH 接続先・リポジトリの場所などが入っています。パスワードや鍵は含みません。
+- **ロボット側に管制 PC のコードを貼る必要はありません。** `sudo ./multipath omr` が SSH 経由で登録します（ロボット側の `./multipath pair join`）。変更前の `node.json5` は `node.json5.before-<時刻>` に残します。
+- ロボットが別の管制 PC に登録済みのときは、移してよいかを確認してから切り替えます。
+- ロボット自身のノードは今までの `ROS_DOMAIN_ID` のまま使えます。回線上のドメイン（`logical_domain`）だけを管制 PC に合わせます。
+- 通信クラスや許可ルールを使う場合は、全 PC の `config/node.json5` に同じ `communication` を書き、`./multipath validate` で検証できます（サンプル: [`examples/control-pc.json5`](../examples/control-pc.json5)、[`examples/robot-pc.json5`](../examples/robot-pc.json5)、複数台: [`examples/README.md`](../examples/README.md)）。
 
 <details>
 <summary>シェル環境（<code>~/.bashrc</code>）の設定オプション</summary>
@@ -303,13 +307,18 @@ sudo ./multipath omr
 <details>
 <summary>SSH で届かないロボットを手動で構築する手順（フォールバック）</summary>
 
-管制 PC の `~/rmw-multipath-bundles/<ロボット>.tar` に登録バンドルが保存されます。これを対象ロボットの `~/.cache/rmw_multipath/omr-bundle.tar`（パーミッション `0600`）へコピーし、ロボット側で次を実行してください。
+管制 PC の `~/rmw-multipath-bundles/<ロボット>.tar` に登録バンドルが保存されます。これを対象ロボットの `~/.cache/rmw_multipath/omr-bundle.tar`（パーミッション `0600`）へコピーし、ロボット側で次を実行してください（`<管制PCのコード>` は、管制 PC の `omr` が失敗時に表示します。`./multipath pair code` でも確認できます）。
 
 ```bash
+./multipath pair join <管制PCのコード>
 sudo ./multipath omr-router
 ```
 
 </details>
+
+#### 役割やペアの変更
+
+PC の役割（管制 / ロボット）を変えるときは、`./multipath init --force --role <server|router>` で `node.json5` を作り直してペアリングします。次の `omr` / `omr-router` は、前の役割や、`node.json5` にない相手との接続サービスが残っていれば一覧を表示し、確認のうえ停止・無効化します。端末がない場合は止めずに終了するので、`--yes` を付けて実行してください。
 
 #### 構築後の設定変更と自動反映（いつ `omr` を再実行するか）
 
@@ -379,9 +388,10 @@ systemctl --user restart rmw-multipath-router
 
 | コマンド | 実行する PC | 用途 |
 |---|---|---|
-| `./multipath setup [--role server] [--overlay WS]` | 全 PC（一般ユーザ） | ビルド、`config/node.json5` 作成、Router 起動、`~/.bashrc` 設定 |
-| `./multipath pair code` | 全 PC（一般ユーザ） | この PC のペアリングコードを表示 |
-| `./multipath pair add <CODE>` | 全 PC（一般ユーザ） | 相手 PC を `peers` へ追加 |
+| `./multipath setup [--role server\|router] [--id NAME] [--domain N] [--overlay WS]` | 全 PC（一般ユーザ） | 役割などの質問、ビルド、`config/node.json5` 作成、Router 起動、`~/.bashrc` 設定 |
+| `./multipath pair code` | ロボット PC（一般ユーザ） | 管制 PC に貼るコードを再表示 |
+| `./multipath pair add <CODE>` | 管制 PC（一般ユーザ） | ロボットを `peers` へ追加（まとめて貼るなら `pair ask`） |
+| `./multipath pair join <CODE>` | ロボット PC（一般ユーザ） | 管制 PC を登録（通常は `omr` が SSH 経由で実行） |
 | `sudo ./multipath omr` | 管制 PC のみ | OMR Server・全ロボットの OMR Router VM・証明書・サービスを構築 |
 | `./multipath status` | 全 PC（一般ユーザ） | Router・物理回線・トンネル・設定反映（`config_apply`）の状態確認 |
 | `./multipath verify` | 管制 PC | 全ロボットとの Topic / Service / Action を一括検証 |
@@ -548,11 +558,8 @@ flowchart LR
 
 ### 複数台セットアップ手順
 
-1. **管制 PC の役割を固定**します（ホスト名順による自動決定を防ぐため）：
-   ```bash
-   ./multipath setup --role server      # 管制 PC
-   ```
-2. **ペアリング**: 管制 PC でロボットごとに `./multipath pair add <コード>` を実行します（`peers` に全台が並びます）。各ロボットでは管制 PC のコードのみ `pair add` します。
+1. **各ロボット PC** で `./multipath setup` を実行し、役割に `2` と答えます。最後に管制 PC に貼る 1 行が表示されます。
+2. **管制 PC** で `./multipath setup` を実行し、役割に `1` と答えて、各ロボットの 1 行を順に貼ります（`peers` に全台が並びます）。後からの追加は `./multipath pair add <コード>` です。
 3. **ポリシーの統一**: 管制 PC の `communication` は全台共通とし、`rules` の `from` / `to` でロボットごとに書き分けます。各ロボットには自分に関係するルールを含む同じ `communication` を配置します（例: [`examples/multi-robot-control.json5`](../examples/multi-robot-control.json5)）。
 4. **一括構築**: 管制 PC で `sudo ./multipath omr` を実行し、`peers` の全台を構築します。
 

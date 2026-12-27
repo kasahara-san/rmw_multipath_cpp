@@ -8,8 +8,8 @@
     { id: "robot-b", zenoh_id: "77fea580c7099d55b284bfe00d2760da",
       ssh: { host: "192.0.2.22", user: "ubuntu", repository: "/home/ubuntu/rmw_multipath_cpp" } },
   ],
-  // Several robots: run `./multipath setup --role server` here, `pair add`
-  // each robot, then `sudo ./multipath omr` sets them all up.
+  // Several robots: run `./multipath setup` on each robot, then here, and paste
+  // the line each robot printed; `sudo ./multipath omr` sets them all up.
   omr: { role: "server", interfaces: "auto", management_interfaces: ["eno1"], discovery: "multicast" },
   communication: {
     classes: {

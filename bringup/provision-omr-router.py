@@ -24,6 +24,7 @@ Steps (each calls the existing, individually reviewed installer):
   5. the MQVPN client and the MPTCP proxies inside the appliance;
   6. the delegation for `multipath enroll`, the enrollment and a Router restart.
 """
+import argparse
 import ipaddress
 import json
 import os
@@ -255,6 +256,11 @@ def bootstrap_rows(data, control_peer_id, interfaces):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     prog='multipath omr-router')
+    parser.add_argument('--yes', action='store_true',
+                        help='stop services left by an earlier role of this PC without asking')
+    arguments = parser.parse_args()
     if os.geteuid():
         raise SystemExit('run with sudo: sudo ./multipath omr-router')
     p.exclusive()
@@ -270,13 +276,15 @@ def main():
         raise SystemExit('the OMR Router belongs on the robot PC (node.role "router"); '
                          'on the control PC run `sudo ./multipath omr`')
     if len(data['peers']) != 1:
-        raise SystemExit('pair this robot with its control PC first: ./multipath pair add <control code>')
+        raise SystemExit('this robot has no control PC yet: paste its line (./multipath pair code) on the '
+                         'control PC and run `sudo ./multipath omr` there')
     management = data['omr']['management_interfaces']
     if management == 'auto' or not management:
         raise SystemExit('node.json5 needs omr.management_interfaces (the NIC for SSH and Internet); '
                          'rerun `./multipath setup`')
     # The OMR VM bridges wired NICs only; "auto" also takes NICs plugged in later.
     patterns, interfaces = p.data_interfaces(data['omr'], wired_only=True)
+    p.retire_leftovers(data, arguments.yes)
     p.ensure_packages('router')
     p.ensure_data_nics(interfaces)
     peer = data['peers'][0]

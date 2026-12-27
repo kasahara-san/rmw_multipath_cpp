@@ -195,10 +195,10 @@ To connect PCs through OpenMPTCProuter (OMR), follow **Steps 1–5** below. Cert
 flowchart TD
   S1["Step 1. Prerequisites on every PC<br/>ROS 2 Humble, NIC wiring, git clone"]
 
-  S1 --> R2["Robot PC (each, as ROS user)<br/>./multipath setup<br/>./multipath pair code"]
-  S1 --> C2["Control PC (as ROS user)<br/>./multipath setup --role server<br/>./multipath pair code"]
+  S1 --> R2["Robot PC (each, as ROS user)<br/>./multipath setup"]
+  S1 --> C2["Control PC (as ROS user)<br/>./multipath setup"]
 
-  R2 <-->|"Exchange codes via<br/>./multipath pair add CODE"| C2
+  R2 -->|"Paste the printed line<br/>on the control PC"| C2
 
   R2 --> R2B["Robot PC (optional)<br/>Add communication section to node.json5"]
   C2 --> C2B["Control PC (optional)<br/>Add matching communication section to node.json5"]
@@ -248,24 +248,28 @@ Check the following on every PC:
 
 ### Step 2. Build and pair (every PC)
 
-Run on every PC **as the unprivileged ROS user** (do not use `sudo`):
+Run as the **unprivileged ROS user** (do not use `sudo`). Doing the robot PCs first and the control PC last is easiest:
 
 ```bash
-# 1) Build, create config/node.json5, start Router, configure ~/.bashrc
-./multipath setup                # on control PC, pass `--role server` to pin the role
-
-# 2) Print this PC's pairing code
-./multipath pair code
-
-# 3) Add the other PC's code (either order)
-./multipath pair add <OTHER_PC_CODE>
+./multipath setup
 ```
 
-**Pairing notes:**
-- On the **control PC**, `pair add` each robot's code; on **each robot PC**, `pair add` the control PC's code.
-- In an interactive terminal, `setup` asks whether this PC is the control PC—answer `yes` or pass `--role server` (important for multi-robot setups).
-- Each PC's `node.id` defaults to its hostname. If two PCs share a hostname, `pair add` stops and prompts you to run `./multipath init --force --id <NAME>` on one of them, then re-print its code and pair again.
-- To enable communication classes and allow rules right away, add the same `communication` section to `config/node.json5` on every PC and check with `./multipath validate` (samples: [`examples/control-pc.json5`](../examples/control-pc.json5), [`examples/robot-pc.json5`](../examples/robot-pc.json5); multi-robot: [`examples/README.md`](../examples/README.md)).
+`setup` first asks only what a person must decide, detects the rest and writes `config/node.json5`. The build that follows needs nobody at the keyboard.
+
+| Question | Asked on | Default (Enter) | Option to answer it beforehand |
+|---|---|---|---|
+| Role (`1` control / `2` robot) | Every PC | none | `--role server` / `--role router` |
+| Name (`node.id`) | Robot PC | Host name plus four digits of this PC | `--id <NAME>` |
+| `ROS_DOMAIN_ID` | Control PC | The current value | `--domain <N>` |
+| The robots' codes | Control PC (one per robot, empty line ends) | none | Later: `./multipath pair add <CODE>` |
+
+**How pairing works:**
+- `setup` on a robot PC ends by printing one line, `./multipath pair add rmwmp1-…`. Paste it on the control PC, into its `setup` or as a command. `./multipath pair code` prints it again.
+- The code holds the name, the SSH address, the repository path and similar values. It holds no password or key.
+- **You do not paste the control PC's code on the robots.** `sudo ./multipath omr` registers it over SSH (`./multipath pair join` on the robot). The previous file is kept as `node.json5.before-<time>`.
+- If a robot already belongs to another control PC, you are asked before it is moved.
+- The robot's own nodes keep their `ROS_DOMAIN_ID`; only the domain on the network (`logical_domain`) follows the control PC.
+- To use communication classes and rules, add the same `communication` section to `config/node.json5` on every PC and check it with `./multipath validate` (samples: [`examples/control-pc.json5`](../examples/control-pc.json5), [`examples/robot-pc.json5`](../examples/robot-pc.json5); multi-robot: [`examples/README.md`](../examples/README.md)).
 
 <details>
 <summary>Shell environment (<code>~/.bashrc</code>) options</summary>
@@ -303,13 +307,18 @@ This single command provisions the control PC and then every robot listed in `pe
 <details>
 <summary>Manual fallback for a robot unreachable over SSH</summary>
 
-The control PC saves the robot's enrollment bundle at `~/rmw-multipath-bundles/<robot>.tar`. Copy it to the robot as `~/.cache/rmw_multipath/omr-bundle.tar` (mode `0600`) and run:
+The control PC saves the robot's enrollment bundle at `~/rmw-multipath-bundles/<robot>.tar`. Copy it to the robot as `~/.cache/rmw_multipath/omr-bundle.tar` (mode `0600`) and run the following there. `omr` prints the control PC's code when it cannot reach a robot; `./multipath pair code` on the control PC prints it too.
 
 ```bash
+./multipath pair join <CONTROL_PC_CODE>
 sudo ./multipath omr-router
 ```
 
 </details>
+
+#### Changing a PC's role or pairing
+
+To turn a control PC into a robot or the reverse, write a new `node.json5` with `./multipath init --force --role <server|router>` and pair again. The next `omr` / `omr-router` lists services left from the earlier role, or from pairings that `node.json5` no longer has, and stops and disables them after asking. Without a terminal it stops with an error instead; pass `--yes` to accept.
 
 #### Ongoing configuration changes (auto-apply vs. rerunning `omr`)
 
@@ -379,9 +388,10 @@ systemctl --user restart rmw-multipath-router
 
 | Command | Where to run | Purpose |
 |---|---|---|
-| `./multipath setup [--role server] [--overlay WS]` | Every PC (ROS user) | Build, create `config/node.json5`, start Router, update `~/.bashrc` |
-| `./multipath pair code` | Every PC (ROS user) | Print this PC's pairing code |
-| `./multipath pair add <CODE>` | Every PC (ROS user) | Add remote PC to `peers` |
+| `./multipath setup [--role server\|router] [--id NAME] [--domain N] [--overlay WS]` | Every PC (ROS user) | Ask the role etc., build, create `config/node.json5`, start Router, update `~/.bashrc` |
+| `./multipath pair code` | Robot PC (ROS user) | Print the code for the control PC again |
+| `./multipath pair add <CODE>` | Control PC (ROS user) | Add a robot to `peers` (`pair ask` takes several) |
+| `./multipath pair join <CODE>` | Robot PC (ROS user) | Register the control PC (normally run by `omr` over SSH) |
 | `sudo ./multipath omr` | Control PC only | Provision OMR Server, every robot's OMR Router VM, PKI, and services |
 | `./multipath status` | Every PC (ROS user) | Inspect Router, physical links, tunnels, and `config_apply` status |
 | `./multipath verify` | Control PC | End-to-end Topic / Service / Action check against every robot |
@@ -546,11 +556,8 @@ flowchart LR
 
 ### Steps
 
-1. **Pin the control PC's role** so hostname ordering cannot override it:
-   ```bash
-   ./multipath setup --role server      # control PC
-   ```
-2. **Pair every robot**: On the control PC, run `./multipath pair add <code>` once per robot (`peers` lists all robots). On each robot, `pair add` only the control PC's code.
+1. **Each robot PC**: run `./multipath setup` and answer `2` for the role. It ends by printing one line for the control PC.
+2. **Control PC**: run `./multipath setup`, answer `1` and paste each robot's line (`peers` then lists all robots). To add one later, run `./multipath pair add <code>`.
 3. **Share policy**: Use one `communication` across all robots on the control PC and separate robots with `from` / `to` in `rules`. Put the matching `communication` (including relevant rules) on each robot (example: [`examples/multi-robot-control.json5`](../examples/multi-robot-control.json5)).
 4. **Provision all robots**: Run `sudo ./multipath omr` on the control PC.
 

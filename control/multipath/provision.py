@@ -342,6 +342,60 @@ APPLY_UNIT = "rmw-multipath-apply"
 _LOCK = None
 
 
+# Services of each role that the other role must not leave running: a robot's
+# OMR Router VM holds the data NICs that the control PC's OMR Server needs, and
+# the reverse.  multipath-peer-network serves both, so it is only stopped here;
+# the provisioning reinstalls it with the new role.
+ROLE_UNITS = {
+    "router": ["multipath-omr-links", "rmw-multipath-omr-router", "rmw-multipath-omr-router-network"],
+    "server": ["multipath-ss-auto-server", "multipath-mqvpn-auto-server*", "multipath-server-l2",
+               "systemd-nspawn@rmw-omr-server", "systemd-nspawn@rmw-multipath-omr-server",
+               "rmw-multipath-omr-server-network"],
+}
+BACKEND = "multipath-backend-"
+
+
+def leftover_units(role, node, peers):
+    """(services of the other role, backends of pairings node.json5 no longer has)."""
+    def in_use(patterns):
+        names = set()
+        for command in (["systemctl", "list-units", "--plain", "--no-legend", "--state=active,activating"],
+                        ["systemctl", "list-unit-files", "--plain", "--no-legend", "--state=enabled"]):
+            listing = subprocess.run([*command, *[f"{name}.service" for name in patterns]],
+                                     capture_output=True, text=True).stdout
+            names |= {line.split()[0] for line in listing.splitlines() if line.split()}
+        return sorted(names)
+    wanted = {f"{BACKEND}{node}-{peer}.service" for peer in peers}
+    other = in_use(ROLE_UNITS["router" if role == "server" else "server"])
+    return other, [unit for unit in in_use([BACKEND + "*"]) if unit not in wanted]
+
+
+def retire_leftovers(data, assume_yes=False):
+    """Stop what an earlier role or pairing of this PC left running, after asking."""
+    role, node = data["node"]["role"], data["node"]["id"]
+    other, backends = leftover_units(role, node, [peer["id"] for peer in data["peers"]])
+    if not other and not backends:
+        return
+    names = {"server": "control PC", "router": "robot"}
+    before = names["router" if role == "server" else "server"]
+    print(f"This PC still runs services of an earlier setup{f' as a {before}' if other else ''}:")
+    for unit in other + backends:
+        print(f"  {unit}")
+    if not assume_yes:
+        if os.environ.get("RMW_MULTIPATH_AUTO_APPLY") or not sys.stdin.isatty():
+            if other:
+                raise SystemExit(f"they conflict with its role now ({names[role]}); run the command in a "
+                                 "terminal, or with --yes, to stop them")
+            print("note: left running; rerun the command in a terminal to stop them")
+            return
+        answer = input(f"Stop and disable them, and continue as a {names[role]}? [Y/n] ").strip().lower()
+        if answer not in {"", "y", "yes"}:
+            raise SystemExit("nothing was changed")
+    if other:
+        subprocess.run(["systemctl", "stop", "multipath-peer-network.service"], check=False)
+    run("systemctl", "disable", "--now", *other, *backends)
+
+
 def exclusive():
     """One provisioning run at a time (a manual run and the json5 watch)."""
     global _LOCK

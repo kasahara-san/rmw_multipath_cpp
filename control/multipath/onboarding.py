@@ -7,21 +7,31 @@ Router role, Zenoh id, wire domain and candidate addresses, and how the
 control PC reaches it over SSH (user, management address, repository) so
 that `multipath omr` can set up the robot's OMR Router without parameters.  Authentication
 of network paths remains the job of the enrolled network service.
+
+``multipath setup`` asks only what a person must decide (``configure``: the
+role, a robot's name, the ROS domain; ``ask_robots``: the robots' codes) and
+writes the rest.  Only the control PC needs codes: `multipath omr` registers
+the control PC on each robot over SSH (``join_control``).
 """
 from __future__ import annotations
 
 import base64
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
+import time
 
 import json5
 
-from .config import (ConfigError, SYSTEM_CONFIG_PATH, default_node_id, derived_zenoh_id,
-                     find_config, load, default_config_path, repository_root, validate)
+from .config import (ConfigError, SYSTEM_CONFIG_PATH, _environment_domain, _identifier,
+                     default_node_id, derived_zenoh_id, find_config, load, default_config_path,
+                     repository_root, validate)
 
 CODE_PREFIX = "rmwmp1-"
 HEADER = """// rmw_multipath node configuration.
@@ -121,7 +131,29 @@ def _read_source(path):
     return json5.loads(text) if text.strip() else {}
 
 
-def init(output=None, *, node_id=None, role=None, management=None, system=False, force=False):
+def suggested_node_id(net=Path("/sys/class/net"), machine_id=Path("/etc/machine-id")):
+    """The host name plus four hex digits of this machine, e.g. "common-a3f2".
+
+    PCs installed from one image share the host name (and sometimes the
+    machine id), so the hardware addresses count too.  The name is written to
+    node.json5 once; adapters added later do not change it."""
+    parts = []
+    try:
+        parts.append(machine_id.read_text().strip())
+    except OSError:
+        pass
+    for name in physical_interfaces(net):
+        try:
+            parts.append((net / name / "address").read_text().strip())
+        except OSError:
+            pass
+    # Short enough that "<robot>-<control PC>" still names a systemd service.
+    host = default_node_id()[:24].rstrip("-_")
+    return f"{host}-{hashlib.sha256(chr(10).join(parts).encode()).hexdigest()[:4]}"
+
+
+def init(output=None, *, node_id=None, role=None, management=None, system=False, force=False,
+         domain=None):
     """Write a node file from detected host state and return a summary."""
     target = Path(output) if output else (SYSTEM_CONFIG_PATH if system else default_config_path())
     if target.exists() and not force:
@@ -131,6 +163,8 @@ def init(output=None, *, node_id=None, role=None, management=None, system=False,
     source = {"schema_version": 3, "node": {"id": node_id or default_node_id()}, "peers": []}
     if role:
         source["node"]["role"] = role
+    if domain is not None:
+        source["node"]["ros_domain_id"] = domain
     # Every other physical NIC carries data ("auto"), including NICs plugged
     # in later.  The management interface (by default the one holding the
     # default route) never carries ROS data, so SSH and Internet access are
@@ -140,6 +174,151 @@ def init(output=None, *, node_id=None, role=None, management=None, system=False,
     _write(target, source)
     return {"config": str(target), "node_id": source["node"]["id"],
             "data_interfaces": data_interfaces, "management_interfaces": management}
+
+
+def _ask(question, default, check):
+    """Ask until CHECK accepts the answer; Enter takes DEFAULT."""
+    while True:
+        answer = input(f"{question} [{default}]: " if default is not None else f"{question}: ").strip()
+        try:
+            return check(answer or ("" if default is None else str(default)))
+        except (ConfigError, ValueError) as error:
+            print(f"  {error}")
+
+
+def _role(answer):
+    roles = {"1": "server", "control": "server", "2": "router", "robot": "router"}
+    if answer.lower() not in roles:
+        raise ConfigError("answer 1 or 2")
+    return roles[answer.lower()]
+
+
+def _name(answer):
+    try:
+        return _identifier(answer, "name")
+    except ConfigError as error:
+        raise ConfigError("use lower-case letters, digits, - and _, starting with a letter") from error
+
+
+def _domain(answer):
+    if not re.fullmatch(r"[0-9]{1,3}", answer) or int(answer) > 232:
+        raise ConfigError("ROS_DOMAIN_ID is a number from 0 to 232")
+    return int(answer)
+
+
+def configure(*, role=None, node_id=None, domain=None, interactive=False, **options):
+    """`multipath setup` on a PC without a node file: ask what only a person
+    knows, detect the rest.  Options given on the command line are not asked."""
+    target = Path(options.get("output") or default_config_path())
+    if target.exists() and not options.get("force"):
+        raise ConfigError(f"{target} already exists but is not valid; run `./multipath validate`, "
+                          "or `./multipath init --force` to write a new one")
+    if interactive and role is None:
+        print("What is this PC?\n  1) control PC (the operator's; serves the robots)\n  2) robot PC")
+        role = _ask("1 or 2", None, _role)
+    if node_id is None:
+        node_id = suggested_node_id()
+        if interactive and role == "router":
+            node_id = _ask("Name of this robot", node_id, _name)
+    if domain is None:
+        domain = _environment_domain()
+        # Robots take the control PC's domain on the network when they join.
+        if interactive and role == "server":
+            domain = _ask("ROS_DOMAIN_ID", domain, _domain)
+    return init(node_id=node_id, role=role, domain=domain, **options)
+
+
+def ask_robots(config=None):
+    """Control PC: read robot codes until an empty line; return how many were added."""
+    path = find_config(config)
+    if path is None:
+        raise ConfigError("no configuration found; run `multipath setup` first")
+    data = load(path)
+    if data["node"]["role"] != "server":
+        raise ConfigError("only the control PC takes robot codes")
+    known = [peer["id"] for peer in data["peers"]]
+    if known:
+        print("Robots already registered: " + ", ".join(known))
+    print("Paste the line that `./multipath setup` printed on each robot PC (empty line: done).")
+    added = 0
+    while True:
+        try:
+            line = input("> ").strip()
+        except EOFError:
+            print()
+            return added
+        if not line:
+            return added
+        try:
+            result = add_peer(line, config)
+        except ConfigError as error:
+            print(f"  not added: {error}")
+            continue
+        added += 1
+        print(f"  {describe(result)}")
+
+
+def describe(result):
+    text = f"{'updated' if result['updated'] else 'added'} {result['peer']}"
+    if result.get("ssh"):
+        text += f" ({result['ssh']['user']}@{result['ssh']['host']})"
+    if result.get("previous_host"):
+        text += (f"; it was at {result['previous_host']}. If that is another robot, "
+                 "two robots share this name: run `./multipath init --force --role router --id NAME` on one")
+    return text
+
+
+def join_control(code, expected_id=None, config=None, replace=False, interactive=False):
+    """Robot: register the control PC (run over SSH by `multipath omr` there).
+
+    A robot that already belongs to this control PC keeps its file, except
+    for the network domain, which the control PC decides."""
+    remote = decode_code(code)
+    path = find_config(config)
+    if path is None:
+        raise ConfigError("this robot has no node.json5; run `./multipath setup` on it")
+    data = load(path)
+    node_id = data["node"]["id"]
+    if expected_id and node_id != expected_id:
+        raise ConfigError(f"this PC is now named '{node_id}', not '{expected_id}'; run `./multipath pair code` "
+                          "here, add it on the control PC and remove the old name from its peers")
+    if remote["role"] != "server":
+        raise ConfigError("this is not a control PC's code")
+    source = _read_source(path)
+    if source.get("node", {}).get("role") == "server":
+        raise ConfigError("this PC is set up as a control PC; to make it a robot run "
+                          "`./multipath init --force --role router` here and pair it again")
+    others = [peer["id"] for peer in data["peers"] if peer["id"] != remote["id"]]
+    paired = [peer for peer in data["peers"] if peer["id"] == remote["id"]
+              and peer["zenoh_id"] == remote["zenoh_id"]]
+    if paired and not others and data["node"]["logical_domain"] == remote["domain"]:
+        return {"config": str(path), "peer": remote["id"], "changed": False}
+    if others and not replace:
+        question = f"This robot ({node_id}) belongs to control PC '{', '.join(others)}'. Move it to '{remote['id']}'?"
+        if not interactive:
+            raise ConfigError(question + " Run again with --replace to do so")
+        if input(question + " [y/N] ").strip().lower() not in {"y", "yes"}:
+            raise ConfigError(f"left with {', '.join(others)}")
+    backup = path.with_name(path.name + time.strftime(".before-%Y%m%d-%H%M%S"))
+    shutil.copy2(path, backup)
+    source["peers"] = [peer for peer in source.get("peers", []) if peer.get("id") == remote["id"]]
+    node = source.setdefault("node", {})
+    node["role"] = "router"
+    # Keep the local domain the robot's own nodes use; map it to the control PC's.
+    node.setdefault("ros_domain_id", data["node"]["ros_domain_id"])
+    node["logical_domain"] = remote["domain"]
+    peer = next(iter(source["peers"]), None)
+    if peer is None:
+        peer = {"id": remote["id"]}
+        source["peers"].append(peer)
+        if remote["addresses"]:
+            peer["addresses"] = remote["addresses"]
+    peer.pop("zenoh_id", None)
+    if remote["zenoh_id"] != derived_zenoh_id(remote["id"]):
+        peer["zenoh_id"] = remote["zenoh_id"]
+    validate(source)
+    _write(path, source)
+    return {"config": str(path), "peer": remote["id"], "changed": True, "backup": str(backup)}
 
 
 def pairing_code(config=None):
@@ -184,9 +363,10 @@ def ssh_endpoint(management, interfaces):
 
 
 def decode_code(code):
-    code = code.strip()
-    if not code.startswith(CODE_PREFIX):
-        raise ConfigError("not an rmw_multipath pairing code")
+    # Also accept the whole printed line (`./multipath pair add rmwmp1-...`).
+    code = next((word for word in code.split() if word.startswith(CODE_PREFIX)), "")
+    if not code:
+        raise ConfigError("not an rmw_multipath pairing code (it starts with rmwmp1-)")
     body = code[len(CODE_PREFIX):]
     try:
         value = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
@@ -213,10 +393,10 @@ def add_peer(code, config=None):
     peers = source.setdefault("peers", [])
     others = [peer for peer in peers if peer.get("id") != remote["id"]]
     if remote["id"] == node["id"]:
-        raise ConfigError(f"both PCs use the same node id '{node['id']}' (by default the host name); "
-                          f"on one of them run `./multipath init --force --id NAME` (this rewrites "
-                          f"its config/node.json5), then `./multipath pair code` there and pair "
-                          f"again on both PCs")
+        raise ConfigError(f"both PCs use the same node id '{node['id']}'. If this is not "
+                          f"this PC's own code, run `./multipath init --force --role router --id NAME` "
+                          f"on the robot (this rewrites its config/node.json5), then "
+                          f"`./multipath pair code` there, and add the new code here")
     local_fixed = "role" in node or bool(others)
     if remote["fixed"]:
         wanted = "router" if remote["role"] == "server" else "server"
@@ -240,9 +420,11 @@ def add_peer(code, config=None):
                               f"here to use the control PC's")
         node["logical_domain"] = remote["domain"]
     peer = next((item for item in peers if item.get("id") == remote["id"]), None)
+    updated = peer is not None
     if peer is None:
         peer = {"id": remote["id"]}
         peers.append(peer)
+    previous = (peer.get("ssh") or {}).get("host")
     if remote["zenoh_id"] != derived_zenoh_id(remote["id"]):
         peer["zenoh_id"] = remote["zenoh_id"]
     else:
@@ -257,4 +439,5 @@ def add_peer(code, config=None):
     validate(source)
     _write(path, source)
     return {"config": str(path), "role": wanted, "peer": remote["id"],
-            "addresses": remote["addresses"]}
+            "addresses": remote["addresses"], "ssh": peer.get("ssh"), "updated": updated,
+            "previous_host": previous if previous != (peer.get("ssh") or {}).get("host") else None}

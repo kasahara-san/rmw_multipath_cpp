@@ -27,6 +27,6 @@ Single PC (no configuration needed):
   export RMW_IMPLEMENTATION=rmw_multipath_cpp
   ros2 run rmw_multipath_cpp rmw_zenohd
 
-Two PCs: ./multipath setup, then ./multipath pair code / pair add on both PCs,
-then sudo ./multipath omr on the control PC.
+Several PCs: run ./multipath setup on each robot PC, then on the control PC,
+and paste the line each robot printed.
 EOF
