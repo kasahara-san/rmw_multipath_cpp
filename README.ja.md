@@ -157,6 +157,32 @@ communication: {
 
 </details>
 
+## 停止
+
+ROS 2の通信だけを止める（各PC）
+
+```sh
+./multipath stop
+systemctl --user start rmw-multipath-router    # 再開
+```
+
+コンテナやVMも含めて止める（各PC。上に続けて実行）
+
+```sh
+sudo ./multipath omr-stop
+sudo ./multipath omr-start    # 再開
+```
+
+<details>
+<summary><b>自動起動を止める・元のRMWに戻す</b></summary>
+<br>
+
+- Routerは次のログイン時、コンテナやVMは次のPC起動時に、自動で立ち上がります。
+- Routerの自動起動を止めるには、`systemctl --user disable --now rmw-multipath-router`を実行します。
+- 元のRMWに戻すには、`./multipath shell --remove`を実行し、新しいターミナルを開きます。
+
+</details>
+
 ## ライセンス
 
 [Apache License 2.0](LICENSE)。ただし`bringup/omr-multipath-mqvpn`のみGPL-2.0-onlyです。無保証です。

@@ -383,6 +383,8 @@ systemctl --user restart rmw-multipath-router
 | `./multipath pair code` | Every PC (ROS user) | Print this PC's pairing code |
 | `./multipath pair add <CODE>` | Every PC (ROS user) | Add remote PC to `peers` |
 | `sudo ./multipath omr` | Control PC only | Provision OMR Server, every robot's OMR Router VM, PKI, and services |
+| `./multipath stop` | Every PC (ROS user) | Stop the Router (resumes at login or with `systemctl --user start rmw-multipath-router`) |
+| `sudo ./multipath omr-stop` / `omr-start` | Target PC | Stop or resume that PC's OMR (container / VM) and root services; settings stay, and they also resume at boot |
 | `./multipath status` | Every PC (ROS user) | Inspect Router, physical links, tunnels, and `config_apply` status |
 | `./multipath verify` | Control PC | End-to-end Topic / Service / Action check against every robot |
 | `./multipath validate [FILE]` | Every PC (ROS user) | Validate `node.json5` syntax and constraints without applying |

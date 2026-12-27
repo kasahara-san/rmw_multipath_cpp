@@ -157,6 +157,32 @@ Built on [rmw_zenoh](https://github.com/ros2/rmw_zenoh), with MPTCP and MPQUIC t
 
 </details>
 
+## Stop
+
+Stop ROS 2 traffic only (each PC)
+
+```sh
+./multipath stop
+systemctl --user start rmw-multipath-router    # resume
+```
+
+Stop the container or VM too (each PC, after the command above)
+
+```sh
+sudo ./multipath omr-stop
+sudo ./multipath omr-start    # resume
+```
+
+<details>
+<summary><b>Turn off autostart, or go back to your previous RMW</b></summary>
+<br>
+
+- The Router starts again at your next login, and the container or VM when the PC boots.
+- To keep the Router from starting, run `systemctl --user disable --now rmw-multipath-router`.
+- To go back to your previous RMW, run `./multipath shell --remove` and open a new terminal.
+
+</details>
+
 ## License
 
 [Apache License 2.0](LICENSE), except `bringup/omr-multipath-mqvpn`, which is GPL-2.0-only. No warranty.

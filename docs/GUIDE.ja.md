@@ -383,6 +383,8 @@ systemctl --user restart rmw-multipath-router
 | `./multipath pair code` | 全 PC（一般ユーザ） | この PC のペアリングコードを表示 |
 | `./multipath pair add <CODE>` | 全 PC（一般ユーザ） | 相手 PC を `peers` へ追加 |
 | `sudo ./multipath omr` | 管制 PC のみ | OMR Server・全ロボットの OMR Router VM・証明書・サービスを構築 |
+| `./multipath stop` | 全 PC（一般ユーザ） | Router を停止（次のログインか `systemctl --user start rmw-multipath-router` で再開） |
+| `sudo ./multipath omr-stop` / `omr-start` | 対象 PC | その PC の OMR（コンテナ / VM）と root サービスを停止・再開（設定は残り、PC 起動時にも再開） |
 | `./multipath status` | 全 PC（一般ユーザ） | Router・物理回線・トンネル・設定反映（`config_apply`）の状態確認 |
 | `./multipath verify` | 管制 PC | 全ロボットとの Topic / Service / Action を一括検証 |
 | `./multipath validate [ファイル]` | 全 PC（一般ユーザ） | `node.json5` を反映前に構文・制約チェック |
