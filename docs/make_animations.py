@@ -58,8 +58,7 @@ def legend(cx,y,keys='bg'):
 def hero():
     T,mid=6,262; L=[('Wired',172),('Wi-Fi',262),('Mesh',352)]
     rnd=random.Random(4); b=[]
-    b.append('<text x="480" y="62" text-anchor="middle" class="m" font-size="34" font-weight="700">rmw_multipath_cpp</text>'
-             '<text x="480" y="96" text-anchor="middle" font-size="19" class="d">Every link. At once.</text>')
+    b.append('<text x="480" y="72" text-anchor="middle" font-size="28" font-weight="700">Every link. At once.</text>')
     for n,y in L: b.append(f'<path d="{link(y,mid)}" fill="none" stroke="#2d4066" stroke-width="2"/>{label(y,n)}')
     b.append('<g class="mv">')
     for k,(n,y) in enumerate(L):
