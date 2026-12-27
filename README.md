@@ -9,6 +9,9 @@
 
 </div>
 
+> [!WARNING]
+> **Prototype.** This is an unstable version under development. Behavior, configuration format and commands may change without notice. Do not use it in production or for safety-critical purposes.
+
 ## Features
 
 - **No code changes**: existing ROS 2 Humble nodes run as they are
