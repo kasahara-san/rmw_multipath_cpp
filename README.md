@@ -4,25 +4,33 @@
 
 </div>
 
+## Features
+
+- **No code changes**: existing ROS 2 Humble nodes run as they are
+- **Several links at once**: wired, Wi-Fi and mesh radio, combined with MPTCP / MPQUIC
+- **Priority per communication**: set it for each topic, service and action
+- **Control over what is sent**: add rules, and only the traffic you allow leaves the PC
+- **One-command network setup**: run it on the control PC to set up as many as 32 robots
+
+Blue: commands, green: state, yellow: logs, gray: traffic not allowed
+
+### Send and receive over multiple links
+
 <p align="center"><img src="docs/hero.svg" width="960" alt="A robot and a control PC exchange ROS 2 traffic over wired, Wi-Fi and mesh links at the same time."></p>
 
-**Every link, at once.** Blue dots are commands from the control PC, and green dots are state from the robot. Your ROS 2 nodes stay unchanged while their traffic spreads over wired, Wi-Fi and mesh links.
+### Prioritize each ROS 2 communication at L3, L4 and L7
 
 <p align="center"><img src="docs/priority.svg" width="960" alt="ROS 2 traffic is sorted by topic at L7, given its own port at L4 and a DSCP mark at L3. Commands pass while logs wait, and a topic that is not allowed stops at L7."></p>
 
-**Commands go first.** Traffic is sorted by topic at L7, given separate ports at L4, and marked with a priority (DSCP) at L3. Yellow boxes are large logs, sent in the gaps between commands (blue) and state (green). Traffic you have not allowed (gray) stops at L7 and never leaves the PC.
+### Recover seamlessly when any link is lost
 
 <p align="center"><img src="docs/failover.svg" width="960" alt="Wi-Fi is cut, traffic continues over the wired and mesh links, and Wi-Fi rejoins. 99.7% was delivered in a test with a 12 second cut."></p>
-
-**Lose a link, keep going.** When Wi-Fi is cut, traffic moves to the remaining links, then returns when Wi-Fi recovers. The green line is the traffic delivered, and the red band is the time the link is down.
 
 <details>
 <summary><b>How it differs from other RMWs</b></summary>
 <br>
 
 <img src="docs/compare.svg" width="960" alt="Top: rmw_zenoh with default settings sends everything over one link and stops while it is cut. Bottom: rmw_multipath_cpp stops a topic that is not allowed at the sender and keeps the rest flowing over other links.">
-
-Blue is commands, green is state, yellow boxes are logs, and gray is traffic you have not allowed.
 
 | | rmw_zenoh (default settings) | rmw_multipath_cpp |
 |---|---|---|
@@ -37,8 +45,6 @@ rmw_zenoh can also do access control and priorities if you add them to its [conf
 ## Get started
 
 <p align="center"><img src="docs/roles.svg" width="960" alt="The control PC is the computer an operator uses at a desk. A robot PC is the computer on board each robot. One control PC connects to 1 to 32 robot PCs."></p>
-
-The **control PC** is the one the operator uses. A **robot PC** is the one on board each robot.
 
 <details>
 <summary><b>What you need</b></summary>
