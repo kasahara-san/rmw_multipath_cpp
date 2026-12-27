@@ -10,7 +10,7 @@
 </div>
 
 > [!WARNING]
-> **Prototype.** This is an unstable version under development. Behavior, configuration format and commands may change without notice. Do not use it in production or for safety-critical purposes.
+> **Prototype.** This is an unstable version under development. Behavior, configuration format and commands may change without notice.
 
 ## Features
 
